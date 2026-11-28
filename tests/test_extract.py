@@ -1063,6 +1063,124 @@ def test_a_card_whose_heading_the_hologram_spoils_is_still_read():
     assert "postcode_matches_state" not in by(card(["LIM AH KOW"], ["NO 5 JALAN 3", "43000 KAJANG"]))  # no state printed: nothing to hold it against
 
 
+def test_what_stands_under_a_card_is_not_read_into_it_and_a_page_that_is_no_card_is_not_read_as_one():
+    from app import mykad
+
+    def page(lines, width=1562, height=1100):
+        return {"page": 1, "width": width, "height": height, "lines": lines, "text": "\n".join(ln["text"] for ln in lines)}
+
+    def read(lines):
+        return mykad.parse([page(lines)])["fields"]
+
+    under_photo = [_span("WARGANEGARA", 67, 330, 857), _span("LELAKI", 65, 216, 900)]
+    # a phone's mark, the card's back copied under its front, a note under a photocopy: a name of two lines with no
+    # joining word between them stays whole, on both designs, whatever stands under the card
+    for name in (["NUR AISYAH BINTI MOHD", "ZAINAL ABIDIN"], ["WONG SIEW LING", "MARY ANNE"]):
+        for address in (ONE, TWO):
+            for alone, under in ((card(name, address), [_at("SHOT ON PHONE 12", 42, 900), _at("AI QUAD CAMERA", 42, 940)]),
+                                 (card(name, address), [_at("850412-10-5759-01-01", 42, 1000), _at("KETUA PENGARAH PENDAFTARAN NEGARA", 42, 1100)]),
+                                 (new_card(name, address, under_photo, number="850412-10-5759"), [_span("Shot on a phone", 484, 844, 1100)])):
+                f = read(alone + under)
+                assert f == read(alone) and (f["name"], f["address"]) == (" ".join(name), ", ".join(address)), (name, address, f)
+    # a territory printed on the postcode's own line has no state under it: a line further down is not the state
+    territory = new_card(["LIM AH KOW"], ["NO. 20", "PERSIARAN PERDANA", "62551 W.P PUTRAJAYA"], under_photo, number="850412-16-5759")
+    f = read(territory + [_span("SHOT ON PHONE 12", 484, 900, 1060)])
+    assert (f["address"], f["state"]) == ("NO. 20, PERSIARAN PERDANA, 62551 W.P PUTRAJAYA", "W.P PUTRAJAYA")
+    # a line under the card that starts with five digits is not the card's postcode
+    f = read(card(["LIM AH KOW"], ONE) + [_at("50450 KUALA LUMPUR", 43, 1000), _at("MALAYSIA", 43, 1030)])
+    assert (f["address"], f["postcode"], f["state"]) == (", ".join(ONE), "43000", "SELANGOR")
+    # a house number of five digits has the address's other lines under it
+    f = read(card(["LIM AH KOW"], ["10234 JALAN 5", "TAMAN MELATI", "43000 KAJANG", "SELANGOR"]))
+    assert (f["postcode"], f["city"], f["state"]) == ("43000", "KAJANG", "SELANGOR")
+    # a house number alone on the address's first line, and a name's last line of two letters, are the card's own
+    for first in ("12", "5", "8A"):
+        for lines in (card(["LIM AH KOW"], [first, "JALAN TELAWI 3", "59100 KUALA LUMPUR", "W. PERSEKUTUAN(KL)"]),
+                      new_card(["LIM AH KOW"], [first, "JALAN TELAWI 3", "59100 KUALA LUMPUR", "W.P KUALA LUMPUR"], under_photo, number="850412-10-5759")):
+            assert read(lines)["address"].startswith(first + ", JALAN TELAWI 3, 59100 KUALA LUMPUR")
+    for lines in (card(["ALEXANDER CHRISTOPHER BENJAMIN", "NG"], ONE), new_card(["ALEXANDER CHRISTOPHER BENJAMIN", "NG"], TWO, under_photo, number="850412-10-5759")):
+        assert read(lines)["name"] == "ALEXANDER CHRISTOPHER BENJAMIN NG"
+    # the place "ANAK BUKIT" over the postcode is the address's one line of its own; a father's name carried on is the name's
+    f = read(card(["LIM AH KOW"], ["ANAK BUKIT", "06550 ALOR SETAR", "KEDAH"]))
+    assert (f["name"], f["address"]) == ("LIM AH KOW", "ANAK BUKIT, 06550 ALOR SETAR, KEDAH")
+    assert read(card(["JUGAH", "ANAK BARIENG"], ONE))["name"] == "JUGAH ANAK BARIENG"
+    # the name's own line not read: no name is given, not the address's first line for one
+    lost = [ln for ln in card(["LIM AH KOW"], ["NO 29", "JALAN WATAN 11", "68000 AMPANG", "SELANGOR"]) if ln["text"] != "LIM AH KOW"]
+    f = read(lost)
+    assert "name" not in f and f["address"] == "NO 29, JALAN WATAN 11, 68000 AMPANG, SELANGOR"
+    # the card prints capitals: a line of small letters where the name's column starts is not its print, a letter read small is
+    f = read(card(["LIM AH KOW"], ONE) + [_at("Registration", 42, 480)])
+    assert (f["name"], f["address"]) == ("LIM AH KOW", ", ".join(ONE))
+    out = mykad.parse([page(card(["LIM AH KoW"], ONE))])
+    assert out["fields"]["name"] == "LIM AH KOW" and out["extra"] == {"name_as_read": "LIM AH KoW"}
+    # an island of Pahang whose post goes through a town of Johor
+    checks = {c["name"]: c["passed"] for c in mykad.parse([page(card(["LIM AH KOW"], ["KAMPUNG TEKEK", "PULAU TIOMAN", "86800 MERSING", "PAHANG"]))])["checks"]}
+    assert checks["postcode_matches_state"] is True
+
+    assert read(card(["0NG AH KOW"], ONE))["name"] == "0NG AH KOW"  # a name whose first letter was read as a digit is still the name
+    # a scrap of one or two characters read above the name, where the chip is, is not the name
+    for scrap in ("EE", "11"):
+        f = read(card(["LIM AH KOW"], TWO) + [_at(scrap, 62, 300)])
+        assert (f["name"], f["address"]) == ("LIM AH KOW", ", ".join(TWO))
+    # print that rises to the right (a card photographed a little from one side): a long line's highest corner is its
+    # far end, so how far lines stand apart is taken where they start. The state under a long postcode line is the card's.
+    def rising(lines, degrees):
+        import math
+        c, s = math.cos(math.radians(-degrees)), math.sin(math.radians(-degrees))
+        return [{**ln, "box": [[x * c - y * s, x * s + y * c] for x, y in ln["box"]]} for ln in lines]
+
+    sea = ["NO 8", "JALAN SS 2/4", "TAMAN SEA", "47300 PETALING JAYA", "SELANGOR"]
+    for lines in (card(["TAN MEI LING"], sea, right=("WARGANEGARA", "PEREMPUAN"), number="900412-10-5678"),
+                  new_card(["TAN MEI LING"], sea, [_span("WARGANEGARA", 67, 330, 857), _span("PEREMPUAN", 65, 290, 900)])):
+        for degrees in (3, 5, -5):
+            out = mykad.parse([page(rising(lines, degrees))])
+            assert (out["fields"]["address"], out["fields"]["state"]) == (", ".join(sea), "SELANGOR"), (degrees, out["fields"])
+            assert {c["name"]: c["passed"] for c in out["checks"]}["postcode_matches_state"] is True
+    # a card lying on a form, or shown in an app's screen, has labels around it and its own two headings: it is the card
+    on_a_form = card(["LIM AH KOW"], ONE) + [_at("IDENTITY CARD", 130, 60), _at("Nama", 900, 300), _at("Alamat", 900, 360), _at("No. Telefon", 900, 420)]
+    assert mykad.is_card(on_a_form) and read(on_a_form)["name"] == "LIM AH KOW"
+
+    # --- pages that are not the card
+    def not_a_card(lines, named=None):
+        pg = page(lines)
+        assert extract.identify([pg], [pg["text"]]) == named and not mykad.is_card(lines)
+        assert mykad.parse([pg]) is None and mykad.parse(extract._upside_down([pg])) is None
+
+    # "Pengenalan" alone is a chapter's title or half of a column's heading, not the card's: a staff list is no card
+    for text in ("PENGENALAN", "Pengenalan", "1. PENGENALAN", "PENGENALAN:", "KAD PENGENAL", "MKAD", "Kad Pengenalan (IC)", "New Identity Card",
+                 "No. Kad Pengenalan", "MyKid"):
+        assert not mykad._is_heading(text), text
+    for text in ("KAD PENGENALAN", "IENTITYCARD", "IDENTITY CARD", "KADPENGENALAN", "KAD PENGENALAM", "MyKad", "MALAYSIA IDENTITY CARD"):
+        assert mykad._is_heading(text), text
+    not_a_card([_at("SENARAI PEKERJA SYARIKAT MAJU JAYA", 60, 40, 34), _at("No. Kad", 520, 133), _at("Nama", 60, 150), _at("Jantina", 900, 150),
+                _at("Jawatan", 1150, 150), _at("Pengenalan", 520, 167), _at("LIM AH KOW", 60, 240), _at("850412-10-5759", 520, 240),
+                _at("LELAKI", 900, 240), _at("PEMANDU", 1150, 240)])
+    # a slip and an app's page that list what a card says, each value beside or under its label
+    slip = [("Nama", "LIM AH KOW"), ("Jenis ID", "MyKad"), ("No. ID", "850412-10-5759"), ("Jantina", "LELAKI"), ("Warganegara", "MALAYSIA"),
+            ("No. Telefon", "012-345 6789"), ("Pelan", "PRABAYAR 35")]
+    not_a_card([_at("PENDAFTARAN PRABAYAR", 60, 40, 34)] + [ln for n, (label, value) in enumerate(slip)
+                                                          for ln in (_at(label, 60, 120 + 44 * n), _at(value, 420, 120 + 44 * n))])
+    # the same slip with its labels worded otherwise: the reader refuses it (the gender stands among the name's lines),
+    # and what the reader refuses is not named a card
+    other = [("Nama Pemohon", "LIM AH KOW"), ("Jenis Pengenalan", "MyKad"), ("No. Pengenalan", "850412-10-5759"), ("Jantina Pemohon", "LELAKI"),
+             ("No. Telefon Bimbit", "012-345 6789"), ("Pelan Dipilih", "PRABAYAR 35")]
+    not_a_card([_at("PENDAFTARAN PRABAYAR", 60, 40, 34)] + [ln for n, (label, value) in enumerate(other)
+                                                          for ln in (_at(label, 60, 120 + 44 * n), _at(value, 420, 120 + 44 * n))])
+    # a person's details under one another with the gender second under the number
+    not_a_card([_at(t, 60, 40 + 50 * n) for n, t in enumerate(["KAD PENGENALAN", "850412-10-5759", "LIM AH KOW", "LELAKI", "NO 5 JALAN 3", "43000 KAJANG", "SELANGOR"])])
+    profile = ["Profil saya", "Nama penuh", "LIM AH KOW", "MyKad", "850412-10-5759", "Jantina", "Lelaki", "Tarikh lahir", "12/04/1985", "Alamat",
+               "NO 5 JALAN 3, 43000 KAJANG", "E-mel", "lim@example.com"]
+    not_a_card([_at(t, 60, 40 + 60 * n) for n, t in enumerate(profile)])
+    # a clinic's card with a person's details under one another and no label, for a caller who says it is a MyKad
+    not_a_card([_at(t, 60, 40 + 50 * n) for n, t in enumerate(["KLINIK SIHAT", "KAD PENDAFTARAN PESAKIT", "LIM AH KOW", "850412-10-5759", "LELAKI",
+                                                               "012-345 6789", "NO 5 JALAN 3", "43000 KAJANG"])])
+    # the child's card has the same build and is another card: its holder is under twelve, which the reader does not reckon with
+    kid = [ln if ln["text"] != "MyKad" else _at("MyKid", 760, 40) for ln in card(["NUR AISYAH BINTI AHMAD"], ONE, number="180305-10-5758")]
+    not_a_card(kid)
+    # a permanent resident's card is of the card's own family: read, with what it prints for the citizenship
+    f = read(card(["SITI BINTI SUPARMAN"], ONE, right=("PEMASTAUTIN TETAP", "PEREMPUAN"), number="850412-10-5758"))
+    assert (f["name"], f["citizenship"], f["gender"]) == ("SITI BINTI SUPARMAN", "PEMASTAUTIN TETAP", "female")
+
+
 def test_a_stamp_laid_across_a_card_is_not_read_as_its_name():
     """An app stamps "GET RIDE / Registration" in red across the photo of a card it keeps. Read as a line where
     the name's column starts, "Registration" became the name and the name the first line of the address."""
@@ -1095,6 +1213,54 @@ def test_a_stamp_laid_across_a_card_is_not_read_as_its_name():
     # two slopes in numbers are two things in one picture (a disc lying level in a tilted holder), not a stamp: nothing is left out
     both = [slanted("LINE %d OF THE HOLDER" % n, 40, 60 * n, 22, 30) for n in range(6)] + [_at("LINE %d OF THE DISC" % n, 300, 500 + 40 * n) for n in range(5)]
     assert headings.level(both) == both
+    # photographed from one side, a page's lines run towards one another: fourteen degrees lie between the card's
+    # first line and its last, and each is the card's own. Its lines all point at one place, and are held against
+    # the direction towards it from where they stand, not against one slope.
+    def towards(text, x, y, place, h=30):
+        degrees = math.degrees(math.atan2(place[1] - y, place[0] - x))
+        return slanted(text, x, y, degrees - 180 if degrees > 90 else degrees + 180 if degrees <= -90 else degrees, h)
+
+    rows = ["KAD PENGENALAN", "850412-10-5759", "LIM AH KOW", "NO 29", "JALAN WATAN 11", "TAMAN SRI WATAN", "68000 AMPANG", "SELANGOR"]
+    for place in ((3400, 460), (-2600, 380)):
+        one_side = [towards(t, 60, 60 + 100 * n, place) for n, t in enumerate(rows)] + [towards("WARGANEGARA", 800, 700, place), towards("LELAKI", 900, 760, place)]
+        slopes = [headings.lean(ln) for ln in one_side if headings.lean(ln) is not None]
+        assert max(slopes) - min(slopes) > 13 and headings.level(one_side) == one_side
+        assert max(headings.off_trend(one_side).values()) < 0.5
+        f = mykad.parse([{"page": 1, "width": 1400, "height": 900, "lines": one_side}])["fields"]
+        assert (f["name"], f["address"], f["gender"]) == ("LIM AH KOW", "NO 29, JALAN WATAN 11, TAMAN SRI WATAN, 68000 AMPANG, SELANGOR", "male")
+        marked = one_side + [slanted("Registration", 70, 330, -15, 60)]  # and a watermark across it is still told from it
+        assert headings.level(marked) == one_side
+        assert mykad.parse([{"page": 1, "width": 1400, "height": 900, "lines": marked}])["fields"]["name"] == "LIM AH KOW"
+    # a leaning card beside a few level lines (an app's screen around it): the level lines and the card's lower ones
+    # happen to point at one place, which is not the card's and makes no stamp of its heading and its number
+    def turned(lines, degrees, about=(640, 400)):
+        c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+        return [{**ln, "box": [[about[0] + (x - about[0]) * c - (y - about[1]) * s, about[1] + (x - about[0]) * s + (y - about[1]) * c] for x, y in ln["box"]]} for ln in lines]
+
+    beside = turned(card(["LIM AH KOW"], ["LOT 12 KAMPUNG BARU", "15000 KOTA BHARU", "KELANTAN"]), 12) + [_at("screen line %02d of an app" % n, 1400, 40 + 50 * n) for n in range(6)]
+    assert headings.level(beside) == beside
+    f = extract.FORMS["mykad"]([{"page": 1, "width": 1800, "height": 900, "lines": beside}])["fields"]
+    assert (f["id_number"], f["name"], f["address"]) == ("850412-10-5759", "LIM AH KOW", "LOT 12 KAMPUNG BARU, 15000 KOTA BHARU, KELANTAN")
+    # a page that curls has no such place: its lines are then held against their middle slope, as before
+    curled = [slanted("LINE %d OF A CURLED PAGE" % n, 40, 60 * n, [0, 0.4, 1, 4, 7, 4, 1, 0.4, 0, -0.4, 0, 0.3][n], 30) for n in range(12)]
+    assert headings.level(curled) == curled and headings.level(curled + [slanted("COPY COPY", 300, 300, 30)]) == curled
+    # print set upright (a number up a margin, as a certificate has) is the page's own; a stamp at a steep angle is not
+    margin = slanted("No. Siri : AB1234567", 1240, 700, -90, 30)
+    assert abs(headings.lean(margin)) == 90.0 and headings.level(plain + [margin]) == plain + [margin]
+    steep = slanted("SAH DILULUSKAN", 700, 200, 60)
+    steep["box"] = steep["box"][3:] + steep["box"][:3]  # as a reader gives a line that runs steeply: its short edge first
+    assert round(headings.lean(steep)) == 60 and headings.level(plain + [steep]) == plain
+    # a line the reader of the picture itself marked as laid across the page is left out whatever its angle and however many
+    told = [dict(slanted("GET RIDE", 150 + 300 * n, 400, -4), across=True) for n in range(6)]
+    assert headings.level(plain + told) == plain
+    # where a stamp lay, the reader says so: clear of the card's values, or across them (what the reader of the picture
+    # read with the stamp's ink taken out is marked, and so is a stamp's line that holds print it could not read apart)
+    check = lambda lines: {c["name"]: c["passed"] for c in extract.FORMS["mykad"]([{"page": 1, "width": 1280, "height": 800, "lines": lines}])["checks"]}.get("clear_of_stamp")  # noqa: E731
+    clear = [dict(slanted("GETRIDE", 150, 400, -4), across=True), dict(slanted("Registration", 70, 495, -4), across=True)]
+    assert check(plain) is None and check(plain + clear) is True
+    assert check([dict(ln, under_stamp=True) if ln["text"] == "LIM AH KOW" else ln for ln in plain] + clear) is False
+    assert check(plain + [dict(slanted("JALAN WATANstration", 43, 660, -4, 30), across=True, over_print=True)]) is False
+    assert check([ln for ln in plain if ln["text"] != "LIM AH KOW"] + clear) is False  # a stamp on the card and no name read
     # the card's background print, read as a line with a letter wrong, is no line of the card
     assert all(mykad._is_background(t) for t in ("AKERAJAANMALAY", "NMALA", "AKERAJAAI", "KERAJAANMALAYSIAKERAJAAN"))
     assert not any(mykad._is_background(t) for t in ("MALAYSIAN AIRLINES", "LIM AH KOW", "JALAN RAJA", "KERA", "TAMAN MALAYSIA RAYA"))

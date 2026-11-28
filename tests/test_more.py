@@ -210,6 +210,20 @@ def test_a_second_reading_in_the_grounds_own_colour_is_taken_where_it_is_surer(m
     assert kept(line("WXY1234", 1.0), line(": WXY1234", 0.98, x=20, w=130)) == "WXY1234"             # longer, but neither surer nor by two
     assert kept(line("TOTAL 135.54", 0.9), line("SOMETHING ELSE HERE", 1.0)) == "TOTAL 135.54"       # not the same line's words
     assert kept(line("TAN MEI LING", 0.9), line("TAN MEI LING", 1.0, y=200)) == "TAN MEI LING"       # another place: no second reading of it
+    # in one colour alone a small comma loses its tail and reads as a stop, and reads so more surely: not taken; ink regained is
+    assert kept(line("338,214.28", 0.958), line("338.214.28", 0.994)) == "338,214.28"
+    assert kept(line("Jumlah 9,319.39", 0.94), line("Jumlah 9.319.39", 0.99)) == "Jumlah 9,319.39"
+    assert kept(line("338.214.28", 0.9), line("338,214.28", 0.99)) == "338,214.28" and kept(line("84.38", 0.9), line("84.33", 1.0)) == "84.33"
+    assert kept(line("338,2I4.28", 0.9), line("338.214.28", 0.99)) == "338,214.28"  # the comma stays whatever else is put right
+    assert kept(line("1,250 dan 1.250", 0.9), line("1,250 dan 1.250 sahaja", 0.99, w=320)) == "1,250 dan 1.250 sahaja"
+    # a space is regained between words, between a number and a word, between the groups of a long number and between
+    # two dates; not inside an amount or a long code
+    assert kept(line("775,442.03", 1.0), line("775, 442.03", 0.96)) == "775,442.03" and kept(line("X 775,442.03", 1.0), line("X775, 442.03", 0.96)) == "X 775,442.03"
+    assert kept(line("425613007208", 1.0), line("4256 1300 7208", 0.97)) == "4256 1300 7208"
+    assert kept(line("15/03/2022-12/03/2025", 1.0), line("15/03/2022 - 12/03/2025", 0.98)) == "15/03/2022 - 12/03/2025"
+    assert kept(line("PMLLAJVF7RV1K50S1", 1.0), line("PMLLAJVF 7RV1K50S1", 0.97)) == "PMLLAJVF7RV1K50S1"
+    assert kept(line("43000KAJANG", 1.0), line("43000 KAJANG", 0.99)) == "43000 KAJANG" and kept(line("NO 12JALAN 3", 1.0), line("NO 12 JALAN 3", 0.96)) == "NO 12 JALAN 3"
+    assert kept(line("B2D", 1.0), line("B2 D", 0.99)) == "B2 D" and kept(line("Cawangan:0701", 0.99), line("Cawangan: 0701", 0.97)) == "Cawangan: 0701"
     both = engine.surer([line("ONE", 0.9), line("TWO", 0.9, y=100)], [line("TWO!", 1.0, y=100), line("THREE", 1.0, y=200)])
     assert [ln["text"] for ln in both] == ["ONE", "TWO!"]  # no line is added or removed
     # the ground's colour is taken where the text stands: a blue card on a red table is blue; a white page has none
@@ -236,6 +250,126 @@ def test_a_second_reading_in_the_grounds_own_colour_is_taken_where_it_is_surer(m
     monkeypatch.setattr(engine, "read", lambda img, script=None: shown.append(1) or [line("RAVIKUMAR A/L", 0.99), line("MUTHUSAMY", 1.0, y=80)])
     engine.read_upright(picture)
     assert shown == [1]
+
+
+def test_a_stamp_is_told_by_its_slope_and_its_ink_and_the_print_under_it_is_read_with_the_ink_taken_out(need_engine):
+    """An app stamps its name in red across the photo of a card it keeps. Told from the card's print by its slope
+    alone, it was the card's name again as soon as the card lay a few degrees the stamp's way."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    address = "NO 29, JALAN WATAN 11, TAMAN SRI WATAN, 68000 AMPANG, SELANGOR"
+    card = synth.identity_card()
+
+    def read(picture):
+        data = synth.png(picture)
+        out = service.extract_fields(data, {"extract": "mykad"}, 3)
+        lines = service.recognise(data, {"detail": "lines"}, 3)["pages"][0]["lines"]
+        return out["fields"], {c["name"]: c["passed"] for c in out["checks"]}, out["checks_passed"], lines
+
+    # the card leans eight degrees the way the stamp rises: ten degrees lie between them, and less as the reader measures it
+    f, checks, passed, lines = read(synth.stamped(synth.on_a_table(card, 8), at=(420, 560)))
+    assert (f["name"], f["address"]) == ("LIM AH KOW", address)
+    assert sorted(ln["text"] for ln in lines if ln.get("across")) == ["GET RIDE", "Registration"]  # marked, and kept in the text
+    assert checks["clear_of_stamp"] is True and passed is True  # it stands clear of the number, the name and the address
+    # a faint stamp across the name: print and stamp come as one line, and with the stamp's ink taken out the name is read
+    f, checks, passed, lines = read(synth.stamped(card, at=(260, 540), solid=115))
+    assert (f["name"], f["address"]) == ("LIM AH KOW", address)
+    assert any(ln.get("under_stamp") and ln["text"] == "LIM AH KOW" for ln in lines)
+    assert checks["clear_of_stamp"] is False and passed is False  # and the caller is told a stamp lay across it
+    # a card with no stamp has no such check, and a line of red print that runs level with the page is the page's own
+    f, checks, passed, lines = read(card)
+    assert (f["name"], "clear_of_stamp" in checks, passed) == ("LIM AH KOW", False, True)
+    page = Image.new("RGB", (1100, 700), "white")
+    d = ImageDraw.Draw(page)
+    for n, text in enumerate(["SIJIL PEMILIKAN KENDERAAN", "No. Pendaftaran : WXY1234", "Nama Pemilik : AHMAD BIN ALI", "No. Enjin : 4G15AB12345",
+                              "No. Casis : PL1BT3SNRGB123456", "Tarikh : 01/07/2023"]):
+        d.text((50, 50 + 80 * n), text, fill="black", font=synth._font(38))
+    d.text((640, 600), "No. Siri : AB1234567", fill=(215, 30, 30), font=synth._font(38))
+    lines, _, _ = engine.read_upright(np.ascontiguousarray(np.asarray(page)[:, :, ::-1]))
+    assert any("AB1234567" in ln["text"] for ln in lines) and not any(ln.get("across") or ln.get("under_stamp") for ln in lines)
+
+
+def test_a_stamps_ink_is_taken_out_of_a_picture_whatever_its_strength():
+    import numpy as np
+    ground, stamp, print_ = np.array([238.0, 214.0, 176.0]), np.array([50.0, 50.0, 230.0]), np.array([24.0, 20.0, 20.0])  # blue, green, red
+    faint, crossed = 0.55 * ground + 0.45 * stamp, 0.55 * print_ + 0.45 * stamp
+    picture = np.array([[ground, stamp, faint, print_, crossed]], dtype=np.uint8)
+    seen = engine.without_ink(picture, ground, stamp, print_)[0].astype(int)
+    assert abs(seen[0] - 235) <= 2 and abs(seen[1] - seen[0]) <= 3 and abs(seen[2] - seen[0]) <= 3  # the ink is as light as the ground
+    assert seen[3] <= 22 and seen[3] < seen[4] < seen[0] - 60  # print stays dark, and print under a faint stamp stays darker than the ground
+    # a grey stamp on a black and white copy lies between the ground and the print: there is no such mix
+    assert engine.without_ink(picture, np.array([240.0] * 3), np.array([150.0] * 3), np.array([30.0] * 3)) is None
+    # which lines are a stamp's: off the page's own lines and in another ink, on the page's own ground
+    img = np.full((700, 1000, 3), (238, 214, 176), np.uint8)
+
+    def line(text, y, ink, degrees=0.0, x=60, w=420, h=40):
+        import cv2
+        import math
+        a = math.radians(degrees)
+        box = [[x, y], [x + w * math.cos(a), y - w * math.sin(a)], [x + w * math.cos(a) + h * math.sin(a), y - w * math.sin(a) + h * math.cos(a)],
+               [x + h * math.sin(a), y + h * math.cos(a)]]
+        strokes = np.zeros(img.shape[:2], np.uint8)
+        cv2.fillPoly(strokes, [np.round(np.array(box)).astype(np.int32)], 1)
+        strokes[:, 1::3] = strokes[:, 2::3] = 0  # a third of the box in ink, the rest ground, as a line of letters is
+        img[strokes > 0] = ink
+        return {"text": text, "confidence": 0.99, "box": [[round(px, 1), round(py, 1)] for px, py in box]}
+
+    own = [line("LINE %d OF THE CARD'S OWN PRINT" % n, 60 + 70 * n, (24, 20, 20)) for n in range(6)]
+    red_print = line("No. Siri : AB1234567", 520, (50, 50, 230))
+    in_black = line("A SECOND PAPER UNDER THE FIRST", 640, (24, 20, 20), degrees=8, x=480)
+    watermark = line("Registration", 470, (50, 50, 230), degrees=8, x=520)
+    assert engine.stamp_lines(img, own + [red_print, in_black, watermark]) == [watermark]
+
+
+def test_a_second_reading_under_a_stamp_is_taken_only_at_the_stamp_and_only_where_it_is_clearly_better(monkeypatch):
+    """A "paid" stamp in an empty corner of an invoice made every line of the page count as touched by its ink, and
+    a lone 9 was replaced by the 6 the second reading made of it; on a form filled in with a red pen a name read
+    right was replaced by two pieces of it. Found by a review of the first version of this step."""
+    import cv2
+    import math
+    import numpy as np
+    img = np.full((900, 1200, 3), 250, np.uint8)  # white paper: the soft edge of a black letter is grey here
+    black, red = (24, 20, 20), (50, 50, 230)
+
+    def line(text, x, y, ink=black, degrees=0.0, w=360, h=40, also=None, confidence=0.99):
+        a = math.radians(degrees)
+        box = [[x, y], [x + w * math.cos(a), y - w * math.sin(a)], [x + w * math.cos(a) + h * math.sin(a), y - w * math.sin(a) + h * math.cos(a)],
+               [x + h * math.sin(a), y + h * math.cos(a)]]
+        strokes = np.zeros(img.shape[:2], np.uint8)
+        cv2.fillPoly(strokes, [np.round(np.array(box)).astype(np.int32)], 1)
+        edge = strokes.copy()
+        strokes[:, 1::4] = strokes[:, 2::4] = strokes[:, 3::4] = 0  # a quarter of the box in ink
+        edge[:, 0::4] = edge[:, 2::4] = edge[:, 3::4] = 0           # and beside each stroke its soft edge, half-way to the paper
+        img[edge > 0] = tuple((int(c) + 250) // 2 for c in ink)
+        img[strokes > 0] = ink
+        if also:  # a stroke of another ink run into the line
+            img[int(y) + 4:int(y) + h - 4, int(x) + w - 60:int(x) + w - 20][:, ::2] = also
+        return {"text": text, "confidence": confidence, "box": [[round(px, 1), round(py, 1)] for px, py in box]}
+
+    rows = [line("ROW %d OF AN INVOICE 9" % n, 60, 60 + 70 * n) for n in range(7)]
+    stamp = [line("TELAH DIBAYAR", 700, 700, red, degrees=13), line("12 MEI 2026", 720, 770, red, degrees=13)]
+    reads = []
+    monkeypatch.setattr(engine, "read", lambda picture, script=None: reads.append(1) or [])
+    # the stamp stands clear of all print: its lines are marked, no line of the page is, and nothing is read again
+    out = engine.under_a_stamp(img, rows + stamp)
+    assert [ln.get("across") for ln in out] == [None] * 7 + [True, True] and not any(ln.get("under_stamp") for ln in out) and reads == []
+    # the stamp runs into two lines beside it: those are read again, and no other line of the page is touched
+    hit = line("JALAN WATAN 11E", 640, 600, also=red, confidence=0.95)
+    nine = line("9", 980, 640, w=60, also=red, confidence=0.9995)
+    lines = rows + [hit, nine] + stamp
+
+    def second(*pieces):
+        monkeypatch.setattr(engine, "read", lambda picture, script=None: [dict(src, text=text, confidence=conf) for src, text, conf in pieces])
+        got = engine.under_a_stamp(img, lines)
+        return {ln["text"]: sorted(k for k in ("across", "under_stamp") if ln.get(k)) for ln in got}
+
+    got = second((hit, "JALAN WATAN 11", 0.94), (nine, "6", 0.9999), (rows[0], "ROW 0 OF AN INVOICE 6", 1.0))
+    assert got["JALAN WATAN 11"] == ["under_stamp"] and "JALAN WATAN 11E" not in got  # the first reading's letters without what the stamp added
+    assert got["9"] == ["under_stamp"] and "6" not in got                              # not surer by a margin: the first reading stands
+    assert got["ROW 0 OF AN INVOICE 9"] == [] and "ROW 0 OF AN INVOICE 6" not in got  # away from the stamp nothing is taken
+    assert second((hit, "JALAN WATAN 11E", 1.0))["JALAN WATAN 11E"] == ["under_stamp"]                       # the same letters: it stands
+    assert second((hit, "JALAN WATAM 11E", 0.99))["JALAN WATAM 11E"] == ["under_stamp"]                      # surer by a margin: taken
+    assert "JALAN WATAN 11E" in second((hit, "JALAN", 0.99), (dict(hit, box=[[p[0] + 200, p[1]] for p in hit["box"]]), "ATAN 11", 0.99))  # two pieces of a sure line: it stands
 
 
 def test_problems_are_named(client, monkeypatch):
