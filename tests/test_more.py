@@ -666,6 +666,63 @@ def test_an_order_check_gives_each_item_with_what_was_asked_of_it_and_whether_it
         assert [it["name"] for it in items] == [name for _, name, _ in synth.ORDER_CHECK]
 
 
+def test_a_tick_is_seen_however_the_pen_went_over_its_square_and_a_shadow_is_no_tick(client, api_key, need_engine):
+    """What a review found the first reading of the squares to miss or to make up."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    def read(picture):
+        r = client.post("/v1/extract", files={"file": ("check.png", synth.png(picture), "image/png")}, headers=api_key)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert (body["document_type"], body["read_by"], body["checks_passed"]) == ("order", "labels", True), body["checks"]
+        return body["fields"]["items"]
+
+    def ticks(picture):
+        return [it["ticked"] for it in read(picture)]
+
+    # a large tick that begins left of the square, turns under it and cuts two of its corners: the middle stays clean
+    assert ticks(synth.order_check({2: "under"})) == [False, False, True, False, False]
+    assert ticks(synth.order_check({n: "under" for n in range(5)}, pen=(40, 40, 44))) == [True] * 5  # every dish served: no clean square left
+    # a tick drawn beside the square that only touches its outline
+    assert ticks(synth.order_check({1: "touch", 4: "touch"})) == [False, True, False, False, True]
+    # a slip with one item has one square, and it is read
+    one = [(2, "NASI LEMAK AYAM KARI", "<TANPA SAMBAL>")]
+    assert ticks(synth.order_check(rows=one)) == [False] and ticks(synth.order_check({0: "cross"}, rows=one)) == [True]
+    # the same dish on two rows, and names that begin with a number: each row has its own square
+    rows = [(1, "TEH TARIK", None), (2, "100 PLUS", None), (1, "TEH TARIK", "<KURANG MANIS>"), (1, "3 LAYER TEA", "<TAKE AWAY>"), (3, "7 UP", None)]
+    items = read(synth.order_check({1: "tick", 2: "cross", 4: "under"}, rows=rows))
+    assert [(it["quantity"], it["name"], it["notes"], it["ticked"]) for it in items] == [
+        (1, "TEH TARIK", None, False), (2, "100 PLUS", None, True), (1, "TEH TARIK", "KURANG MANIS", True), (1, "3 LAYER TEA", "TAKE AWAY", False),
+        (3, "7 UP", None, True)]
+    # an empty square is not ticked by the edge of a hard shadow across it, nor by a fold through it, nor on a photo
+    # taken a little from one side, on which the squares are narrower than they are high
+    clean = synth.order_check()
+    shaded = np.asarray(clean).astype(float)
+    shaded[634:] *= 0.62  # the shadow's edge runs through the square of the third row
+    assert ticks(Image.fromarray(shaded.astype("uint8"))) == [False] * 5
+    folded = clean.copy()
+    ImageDraw.Draw(folded).line((0, 742, 900, 742), fill=(196, 196, 190), width=2)  # through the square of the fourth row
+    assert ticks(folded) == [False] * 5
+    narrow = synth.order_check({1: "tick", 3: "cross"})
+    assert ticks(narrow.resize((int(narrow.width * 0.9), narrow.height), Image.LANCZOS)) == [False, True, False, True, False]
+
+
+def test_round_brackets_round_a_word_are_no_box_to_tick(need_engine):
+    """"(PEDAS)" printed at the end of the rows of a list is a word of the item, not a typed [ ] with a tick in it."""
+    import cv2
+    import numpy as np
+    from app import lists
+    img = np.full((520, 900, 3), 245, np.uint8)
+    for n, (name, size) in enumerate((("Mee Goreng Mamak", "(PEDAS)"), ("Nasi Lemak Ayam", "(BESAR)"), ("Air Mineral", "(SEJUK)"), ("Teh Lemon Madu", "(PANAS)"))):
+        y = 100 + 80 * n
+        cv2.putText(img, "1 " + name, (60, y), cv2.FONT_HERSHEY_DUPLEX, 1.0, (40, 45, 60), 2, cv2.LINE_AA)
+        cv2.putText(img, size, (700, y), cv2.FONT_HERSHEY_DUPLEX, 1.0, (40, 45, 60), 2, cv2.LINE_AA)
+    lines = engine.read(img)
+    assert any("PEDAS" in ln["text"] for ln in lines)
+    assert lists.brackets(img, lines) == []
+
+
 def test_a_plain_page_gets_no_quantities_or_strokes(need_engine):
     import cv2
     import numpy as np

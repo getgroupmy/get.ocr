@@ -293,11 +293,13 @@ ORDER_CHECK = [(1, "KAILAN GORENG (BAWANG PUTIH)", None), (1, "MEE KANTONIS", "<
                (1, "AIR MINERAL BOTOL", None), (1, "TEH LEMON MADU PANAS", None)]
 
 
-def order_check(ticked: dict = None, pen=(170, 70, 30), lean: float = 0.0) -> Image.Image:
+def order_check(ticked: dict = None, pen=(170, 70, 30), lean: float = 0.0, rows: list = None) -> Image.Image:
     """A made-up order check as a restaurant lays it on the table: a quantity and an item on each row, what was
     asked of an item in angle brackets under it, and a small square at the end of each row for the waiter to
     tick. `ticked`: for the rows that a hand marked, how ("tick": a tick that runs out over the square's edge,
-    "cross": a cross kept inside it, "scribble"), in a pen of colour `pen` (blue, green, red parts)."""
+    "under": a large one that begins left of the square, turns under it and cuts its corners, "touch": one drawn
+    beside the square that only touches its outline, "cross": a cross kept inside it, "scribble"), in a pen of
+    colour `pen` (blue, green, red parts). `rows`: other items than ORDER_CHECK's."""
     im = Image.new("RGB", (900, 1100), (236, 236, 232))
     d = ImageDraw.Draw(im)
     ink = (38, 38, 44)
@@ -309,7 +311,7 @@ def order_check(ticked: dict = None, pen=(170, 70, 30), lean: float = 0.0) -> Im
         d.text(xy, text, fill=ink, font=_font(30))
     d.line((60, 474, 840, 474), fill=(120, 120, 120), width=1)
     y = 500
-    for n, (quantity, name, asked) in enumerate(ORDER_CHECK):
+    for n, (quantity, name, asked) in enumerate(rows or ORDER_CHECK):
         d.text((92, y), str(quantity), fill=ink, font=_font(32))
         d.text((150, y), name, fill=ink, font=_font(32))
         box = (780, y + 2, 814, y + 38)
@@ -319,6 +321,12 @@ def order_check(ticked: dict = None, pen=(170, 70, 30), lean: float = 0.0) -> Im
         if how == "tick":
             d.line((box[0] + 5, box[1] + 18, box[0] + 14, box[1] + 30), fill=colour, width=5)
             d.line((box[0] + 14, box[1] + 30, box[2] + 22, box[1] - 16), fill=colour, width=5)  # out over the corner
+        elif how == "under":
+            d.line((box[0] - 12, box[1] + 16, box[0] + 15, box[3] + 8), fill=colour, width=4)
+            d.line((box[0] + 15, box[3] + 8, box[2] + 28, box[1] - 28), fill=colour, width=4)
+        elif how == "touch":
+            d.line((box[2] + 1, box[1] + 20, box[2] + 10, box[3] - 2), fill=colour, width=4)
+            d.line((box[2] + 10, box[3] - 2, box[2] + 30, box[1] - 10), fill=colour, width=4)
         elif how == "cross":
             d.line((box[0] + 7, box[1] + 7, box[2] - 7, box[3] - 7), fill=colour, width=4)
             d.line((box[0] + 7, box[3] - 7, box[2] - 7, box[1] + 7), fill=colour, width=4)

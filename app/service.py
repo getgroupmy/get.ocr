@@ -143,9 +143,10 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                 scale = page.width / image.shape[1]  # a text page is measured in points, its picture in pixels
                 out["codes"] = [{**c, "box": [[round(x * scale, 1), round(y * scale, 1)] for x, y in c["box"]]}
                                 for c in codes.find(image)]
-            if page.image is not None and options.get("extract") in ("order", "auto") and any(
-                    ln.get("struck") or ln["text"][:1].isdigit() for ln in lines):
-                # for an order list: which rows are ticked, in a typed [ ] or a drawn square at the row's end
+            if page.image is not None and any(ln.get("struck") or ln["text"][:1].isdigit() for ln in lines) and (
+                    options.get("extract") == "order" or (options.get("extract") == "auto" and extract.may_be_order(out["text"]))):
+                # for an order list: which rows are ticked, in a typed [ ] or a drawn square at the row's end. Only a
+                # page that may be one is looked at: the search is of no use to any other paper
                 out["list_marks"] = lists.brackets(page.image, lines) + lists.boxes(page.image, lines)
             if (options.get("marks") or options.get("preview")) and not office:
                 image = page.image if page.image is not None else doc.page(n, use_text_layer=False).image
@@ -155,7 +156,7 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                     return [[round(x * scale, 1), round(y * scale, 1)] for x, y in box]
                 if options.get("marks"):
                     seen_lines = lines if page.image is not None else []  # a text page's lines are in points, not pixels
-                    out["checkboxes"] = [{**c, "box": to_page(c["box"])} for c in
+                    out["checkboxes"] = [{**{k: v for k, v in c.items() if k != "row"}, "box": to_page(c["box"])} for c in
                                          marks.checkboxes(image, seen_lines) + lists.brackets(image, seen_lines)] \
                         if page.image is not None else []
                     out["stamps"] = [{**st, "box": to_page(st["box"])} for st in marks.stamps(image)]

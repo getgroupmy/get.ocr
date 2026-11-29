@@ -1,5 +1,5 @@
 """What a printed list of items carries beside its lines of text: the quantity standing alone in
-front of an item, a pen stroke through it, and the empty [ ] printed at the end of a row.
+front of an item, a pen stroke through it, and the empty [ ] or the small square printed at the end of a row.
 
 The line finder misses a lone "1" set apart from the item's name, more so with a pen stroke over
 it. Here the place in front of each line is looked at directly."""
@@ -291,15 +291,19 @@ def brackets(img: np.ndarray, lines: list[dict]) -> list[dict]:
         return []
     h = heights[len(heights) // 2]
     ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 15)
-    count, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
-    # a square bracket: a tall, narrow piece of ink about as high as a line of text
+    count, pieces, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    # a square bracket: a tall, narrow piece of ink about as high as a line of text, with a straight upright stroke
+    # (a round bracket has none: "(PEDAS)" printed at the end of a row is no box to tick)
     sides = []
     for k in range(1, count):
         x, y, bw, bh, area = (int(v) for v in stats[k])
         if 0.6 * h <= bh <= 1.6 * h and 0.08 * h <= bw <= 0.45 * bh and area >= 0.25 * bw * bh \
                 and not any(sx0 + 0.3 * h <= x and x + bw <= sx1 - 0.3 * h and sy0 - 2 <= y + bh / 2 <= sy1 + 2
-                            for sx0, sy0, sx1, sy1 in (_span(ln["box"]) for ln in lines if len(ln["text"]) > 3)):
+                            for sx0, sy0, sx1, sy1 in (_span(ln["box"]) for ln in lines if len(ln["text"]) > 3)) \
+                and float((pieces[y:y + bh, x:x + bw] == k).mean(axis=0).max()) >= 0.65:
             sides.append((x, y, bw, bh))
+    # a word read between two brackets is a word in brackets ("[PEDAS]"), whatever a pen's mark there was read as
+    words = [_span(ln["box"]) for ln in lines if len(re.sub(r"[^A-Za-z0-9]", "", ln["text"])) >= 3]
     sides.sort(key=lambda s: (s[1], s[0]))
     out, used = [], set()
     for a, (x, y, bw, bh) in enumerate(sides):
@@ -307,6 +311,8 @@ def brackets(img: np.ndarray, lines: list[dict]) -> list[dict]:
             continue
         for b, (x2, y2, bw2, bh2) in enumerate(sides):
             if b in used or b == a or not (0.8 * h < x2 - x < 5 * h and abs(y2 - y) < 0.3 * h and abs(bh2 - bh) < 0.3 * h):
+                continue
+            if any(x + bw <= (wx0 + wx1) / 2 <= x2 and y <= (wy0 + wy1) / 2 <= y + bh for wx0, wy0, wx1, wy1 in words):
                 continue
             used.update((a, b))
             inside = ink[y + int(0.1 * bh):y + int(0.9 * bh), x + bw + 2:x2 - 2]
@@ -320,78 +326,115 @@ def brackets(img: np.ndarray, lines: list[dict]) -> list[dict]:
     out = [b for b in out if abs((b["box"][0][0] + b["box"][1][0]) / 2 - middle) < 2 * h]  # one column of them
     # The row each stands at the end of. On a curled slip the column of [ ] sits a little higher or
     # lower than the rows of text, by the same amount all the way down: find that shift first.
-    rows = [((sp[1] + sp[3]) / 2, ln["text"]) for ln, sp in ((ln, _span(ln["box"])) for ln in lines)
+    rows = [((sp[1] + sp[3]) / 2, ln["text"], sp) for ln, sp in ((ln, _span(ln["box"])) for ln in lines)
             if sp[0] < out[0]["box"][0][0] and len(ln["text"].strip()) > 2]
     ats = [(b["box"][0][1] + b["box"][2][1]) / 2 for b in out]
-    shifts = [mid - at for at in ats for mid, _ in rows if abs(mid - at) < 0.9 * h] or [0.0]
-    shift = min(shifts, key=lambda d: sum(min((abs(mid - at - d) for mid, _ in rows), default=h) for at in ats))
+    shifts = [mid - at for at in ats for mid, _, _ in rows if abs(mid - at) < 0.9 * h] or [0.0]
+    shift = min(shifts, key=lambda d: sum(min((abs(mid - at - d) for mid, _, _ in rows), default=h) for at in ats))
     for b, at in zip(out, ats):
-        near = sorted((abs(mid - at - shift), text) for mid, text in rows)
-        b["label"] = max((text for gap, text in near if gap < near[0][0] + 0.25 * h), key=len) if near and near[0][0] < 0.6 * h else None
+        near = sorted(((abs(mid - at - shift), text, sp) for mid, text, sp in rows), key=lambda r: r[0])
+        beside = max((r for r in near if r[0] < near[0][0] + 0.25 * h), key=lambda r: len(r[1])) if near and near[0][0] < 0.6 * h else None
+        b["label"], b["row"] = (beside[1], list(beside[2])) if beside else (None, None)  # the line it stands beside, and where
     return out
 
 
 def boxes(img: np.ndarray, lines: list[dict]) -> list[dict]:
     """The small squares printed at the end of the rows of a list for a hand to tick, top to bottom, and whether
-    something is drawn in each. A square standing clean is found by its outline. A tick seldom stays inside
-    its square: where the pen runs over the edge the outline is no square any more, so once two clean squares
-    show where the column stands, the same place at the end of every other row is looked at as well."""
+    something is drawn in each; each with the place of the line it stands beside ("row"). A square is found by
+    its outline, or by its inside where a pen ran over the outline. Where the pen left neither whole, the place
+    the column of squares gives for the row is looked at directly. One square alone counts only where it ends
+    its row, as the square of a slip with one item does."""
     import cv2
 
     from . import marks
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
     H, W = gray.shape
-    found = [b for b in marks.checkboxes(img, lines) if b.get("label")]
-    if len(found) < 2:
+    if img.ndim != 3:
+        return []
+    inked = marks.ink_of(gray)
+    # a square photographed a little from one side is narrower than it is high
+    found = [b for b in marks.squares(img, lines, ratio=(0.65, 1.5), ink=inked) if b.get("label")]
+    if not found:
         return []
 
     def place(b: dict) -> tuple:  # left, top, right, bottom
         return b["box"][0][0], b["box"][0][1], b["box"][2][0], b["box"][2][1]
 
-    side = float(np.median([place(b)[2] - place(b)[0] for b in found]))
+    def kept() -> list:
+        return [b for b in found if abs((place(b)[0] + place(b)[2]) / 2 - middle) < 1.5 * wide
+                and 0.7 * wide <= place(b)[2] - place(b)[0] <= 1.4 * wide and 0.7 * high <= place(b)[3] - place(b)[1] <= 1.4 * high]
+
+    wide = float(np.median([place(b)[2] - place(b)[0] for b in found]))
+    high = float(np.median([place(b)[3] - place(b)[1] for b in found]))
     middle = float(np.median([(place(b)[0] + place(b)[2]) / 2 for b in found]))
-    found = [b for b in found if abs((place(b)[0] + place(b)[2]) / 2 - middle) < 1.5 * side
-             and 0.7 * side <= place(b)[2] - place(b)[0] <= 1.4 * side]
-    if len(found) < 2:
-        return []  # one square alone is not a column of them
+    found = kept()
+    if not found:
+        return []
+    spans = [(_span(ln["box"]), ln["text"]) for ln in lines if len(ln["text"].strip()) > 2]
+    # the squares end their rows or begin them: the print stands at one side of the column
+    at_left = [(sp, text) for sp, text in spans if sp[2] < middle - 0.5 * wide]
+    at_right = [(sp, text) for sp, text in spans if sp[0] > middle + 0.5 * wide]
+    tops, feet = min(place(b)[1] for b in found) - high, max(place(b)[3] for b in found) + high
+    rows = max(at_left, at_right, key=lambda side: sum(1 for sp, _ in side if tops <= (sp[1] + sp[3]) / 2 <= feet))
+    if len(found) == 1:  # one square is no column: it counts where nothing but its row stands beside it
+        x0, y0, x1, y1 = place(found[0])
+        beside = [sp for sp, _ in spans if abs((sp[1] + sp[3]) / 2 - (y0 + y1) / 2) < 0.8 * high]
+        if not beside or not any(0.5 * high <= sp[3] - sp[1] <= 2.5 * high for sp in beside) \
+                or not (all(sp[2] <= x0 for sp in beside) or all(sp[0] >= x1 for sp in beside)):
+            return []
     # where the column stands at each height (a slip photographed at a slant: it drifts steadily down the page),
     # and how far above or below the middle of its row a square sits
     ys = np.array([(place(b)[1] + place(b)[3]) / 2 for b in found])
     xs = np.array([(place(b)[0] + place(b)[2]) / 2 for b in found])
-    drift = np.polyfit(ys, xs, 1) if len(found) >= 3 and float(np.ptp(ys)) > 3 * side else np.array([0.0, float(np.median(xs))])
-    rows = [(sp, ln["text"]) for ln, sp in ((ln, _span(ln["box"])) for ln in lines)
-            if sp[2] < middle - 0.5 * side and len(ln["text"].strip()) > 2]
+    drift = np.polyfit(ys, xs, 1) if len(found) >= 3 and float(np.ptp(ys)) > 3 * high else np.array([0.0, float(np.median(xs))])
     offsets = [min(((sp[1] + sp[3]) / 2 - y for sp, _ in rows), key=abs, default=0.0) for y in ys]
     offset = float(np.median(offsets)) if offsets else 0.0
-    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 15) > 0
-    def row_of(b: dict) -> Optional[str]:  # the row a square stands at the end of: the nearest by height, not by reach
-        at = (place(b)[1] + place(b)[3]) / 2 + offset
-        near = min(rows, key=lambda r: abs((r[0][1] + r[0][3]) / 2 - at), default=None)
-        return near[1] if near is not None and abs((near[0][1] + near[0][3]) / 2 - at) < 0.8 * side else None
+    ink = inked > 0
 
-    out = [{**b, "kind": "box", "label": row_of(b)} for b in found]
+    def row_of(at: float) -> Optional[tuple]:  # the row a square stands beside: the nearest by height, not by reach
+        near = min(rows, key=lambda r: abs((r[0][1] + r[0][3]) / 2 - at - offset), default=None)
+        return near if near is not None and abs((near[0][1] + near[0][3]) / 2 - at - offset) < 0.8 * high else None
+
+    out = []
+    for b in found:
+        x0, y0, x1, y1 = place(b)
+        row = row_of((y0 + y1) / 2)
+        # a pen that only touches the outline leaves the inside clean; the ink then reaches past the square as far
+        # as a stroke of a pen does, and no further (a ruled line that touches a square runs on across the page)
+        ix0, iy0, ix1, iy1 = b["ink"]
+        print_side = rows is at_left  # the row's own print may run into its square: ink reaching that way says nothing
+        reach = max(0 if print_side else x0 - ix0, ix1 - x1 if print_side else 0, y0 - iy0, iy1 - y1)
+        pen = 0.3 * min(wide, high) <= reach - 4 <= 2.5 * max(wide, high)
+        out.append({"box": b["box"], "checked": bool(b["checked"] or pen), "fill": b["fill"], "label": row[1] if row else None,
+                    "row": list(row[0]) if row else None, "kind": "box"})
+    w2, h2 = int(round(wide / 2)), int(round(high / 2))
+    words = [sp for sp, _ in spans]
     for sp, text in rows:
         mid = (sp[1] + sp[3]) / 2 - offset  # where this row's square would sit
-        if any(abs((place(b)[1] + place(b)[3]) / 2 - mid) < 0.8 * side for b in out):
-            continue
-        if not (ys.min() - 4 * side <= mid <= ys.max() + 4 * side):
-            continue  # not beside the list
+        if any(abs((place(b)[1] + place(b)[3]) / 2 - mid) < 0.8 * high for b in out) or not (tops - 8 * high <= mid <= feet + 8 * high):
+            continue  # this row's square is found already, or the row stands far from the list
         cx = float(np.polyval(drift, mid))
-        x0, y0, x1, y1 = int(cx - side / 2), int(mid - side / 2), int(cx + side / 2), int(mid + side / 2)
-        if x0 < 0 or y0 < 0 or x1 >= W or y1 >= H:
-            continue
-        reach = int(0.45 * side)
+        if any(wx0 <= cx <= wx1 and wy0 <= mid <= wy1 for wx0, wy0, wx1, wy1 in words):
+            continue  # print stands there ("Guest # 2" at the right of its row), not a square
+
+        def sides(dx: int, dy: int) -> tuple:  # the square laid at this place, a little to one side: how much of each side of its outline is there
+            x0, y0, x1, y1 = int(cx) + dx - w2, int(mid) + dy - h2, int(cx) + dx + w2, int(mid) + dy + h2
+            if x0 < 3 or y0 < 3 or x1 >= W - 3 or y1 >= H - 3:
+                return 0.0, (x0, y0, x1, y1)
+            edges = (ink[y0 - 2:y0 + 3, x0:x1].any(axis=0), ink[y1 - 2:y1 + 3, x0:x1].any(axis=0),
+                     ink[y0:y1, x0 - 2:x0 + 3].any(axis=1), ink[y0:y1, x1 - 2:x1 + 3].any(axis=1))
+            return min(float(e.mean()) for e in edges), (x0, y0, x1, y1)
+        outline, (x0, y0, x1, y1) = max((sides(dx, dy) for dx in (0, -3, 3, -6, 6) for dy in (0, -3, 3, -6, 6)), key=lambda s: s[0])
+        if outline < 0.7:
+            continue  # no square stands beside this row (a remark under an item, a line that is no item): all four sides make one
+        reach = int(0.45 * min(wide, high))
         about = ink[max(y0 - reach, 0):y1 + reach, max(x0 - reach, 0):min(x1 + reach, W)]
-        pad = max(2, int(0.22 * side))
+        pad = max(2, int(0.22 * min(wide, high)))
         inside = ink[y0 + pad:y1 - pad, x0 + pad:x1 - pad]
-        edge = np.concatenate([ink[y0 - 2:y0 + 3, x0:x1].any(axis=0), ink[y1 - 2:y1 + 3, x0:x1].any(axis=0),
-                               ink[y0:y1, x0 - 2:x0 + 3].any(axis=1), ink[y0:y1, x1 - 2:x1 + 3].any(axis=1)])
-        if edge.mean() < 0.5:
-            continue  # no square stands at the end of this row (a remark under an item, a line that is no item)
         filled = float(inside.mean()) if inside.size else 0.0
-        beyond = float(about.mean()) * about.size - float(ink[y0 - 2:y1 + 3, x0 - 2:x1 + 3].sum())  # ink outside the square
-        out.append({"box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "checked": filled > 0.06 or beyond > 0.12 * side * side,
-                    "fill": round(filled, 3), "label": text, "kind": "box"})
+        beyond = float(about.sum()) - float(ink[max(y0 - 4, 0):y1 + 5, max(x0 - 4, 0):x1 + 5].sum())  # ink outside the square and its outline
+        out.append({"box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "checked": filled > 0.06 or beyond > 0.12 * wide * high,
+                    "fill": round(filled, 3), "label": text, "row": list(sp), "kind": "box"})
     return sorted(out, key=lambda b: b["box"][0][1])
 
 

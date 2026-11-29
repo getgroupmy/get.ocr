@@ -425,10 +425,107 @@ def test_an_order_slip_is_read_by_where_its_lines_stand():
     assert read(["Order List", "Table No: 4"])[0] is None
 
 
+def test_an_order_slip_the_reader_cannot_vouch_for_is_left_to_the_model():
+    """What a review broke the first reader of order slips with. A line taken for the wrong thing gives a wrong order
+    with nothing to show for it, so the reader answers only for a slip it follows line by line."""
+    from app import orders
+
+    def read(rows):
+        lines = [_at(text, x, 40 + 50 * n) for n, row in enumerate(rows) for text, x in (row if isinstance(row, list) else [(row, 60)])]
+        out = orders.parse([{"page": 1, "lines": lines}])
+        return out and out["fields"]
+
+    def items(f):
+        return [tuple(v for v in (i["quantity"], i["name"], i["short_name"], i["notes"]) if v is not None) for i in f["items"]]
+
+    head = ["Order Check", [("Table # 7", 60), ("Guest # 3", 600)], [("Qty", 60), ("Item", 130)]]
+    kitchen = ["** Order List **", "Table No: 04", "** Dine In - New **"]
+    # a word of how an order is served, in a remark or in a dish's name, is the dish's: one dish taken away from a table that eats in
+    f = read(head + [[("1", 70), ("MEE KANTONIS", 130)], [("<TAKE AWAY>", 130)], [("2", 70), ("NASI LEMAK BUNGKUS", 130)], [("1", 70), ("TAKE AWAY BOX", 130)]])
+    assert items(f) == [(1.0, "MEE KANTONIS", "TAKE AWAY"), (2.0, "NASI LEMAK BUNGKUS"), (1.0, "TAKE AWAY BOX")] and f["service_type"] is None
+    f = read(kitchen + ["2 *TEH TARIK", "KURANG MANIS", "1 *MEE HOON GORENG", "BUNGKUS", "TAMBAH TELUR", "1 *NASI AYAM TAPAU"])
+    assert items(f) == [(2.0, "TEH TARIK", "KURANG MANIS"), (1.0, "MEE HOON GORENG", "BUNGKUS TAMBAH TELUR"), (1.0, "NASI AYAM TAPAU")]
+    assert f["service_type"] == "Dine In"
+    # a quantity read into its name's star; a short name whose dot was not read is no fifty-one of anything
+    f = read(kitchen + ["1 *51.THAI FRAGRANT STEAMED RICE", "51 STEAMED RICE", "2*THAI ICED TEA", "NO SUGAR"])
+    assert items(f) == [(1.0, "51.THAI FRAGRANT STEAMED RICE", "51 STEAMED RICE"), (2.0, "THAI ICED TEA", "NO SUGAR")]
+    # a line that begins with a number is not an item for that: a date with its month's name, the guests, a count
+    f = read(["KITCHEN ORDER", "Table: 12", [("29 Nov 2026 19:57", 250)], "4 PAX", "2 NASI LEMAK AYAM", "1 TEH TARIK", "- KURANG MANIS", "No. of items: 2",
+              "*** END OF ORDER ***"])
+    assert items(f) == [(2.0, "NASI LEMAK AYAM"), (1.0, "TEH TARIK", "KURANG MANIS")]
+    assert (f["table"], f["guests"], f["date"], f["time"]) == ("12", 4.0, "2026-11-29", "19:57")
+    assert read(["ORDER SLIP", "Table: 5", "2 NASI LEMAK AYAM", "1 TEH TARIK", "No. of items: 5"]) is None  # the till counted more than was read
+    # two labels read as one line; a label with nothing after it; the time the slip was printed where it labels none
+    f = read(["Order Check", "Order Time :19:57:32 Date :29/11/2026", "Table: 12   Pax: 4", [("1", 70), ("MEE KANTONIS", 130)]])
+    assert (f["table"], f["guests"], f["date"], f["time"]) == ("12", 4.0, "2026-11-29", "19:57:32")
+    f = read(["Order Check", [("Table #", 60), ("Guest # 2", 600)], [("Qty", 60), ("Item", 130)], [("1", 70), ("MEE KANTONIS", 130)], "29/11/2026 7:58:16PM"])
+    assert (f["table"], f["guests"], f["date"], f["time"]) == (None, 2.0, "2026-11-29", "7:58:16PM")
+    # the order's own number, table and guests in large type above the title; the seller's "(#...)" there is still not the order's
+    f = read(["KOPITIAM SERI PAGI", "(#990011)", "Order No: 1234", "TABLE 12", "PAX 4", "*** KITCHEN ORDER ***", "Server: Farid", "2 NASI LEMAK AYAM"])
+    assert (f["order_number"], f["table"], f["guests"], f["staff"]) == ("1234", "12", 4.0, "Farid")
+    # what the reader made of a tick square or of a tick is no word of the item
+    f = read(head + [[("1", 70), ("AIR MINERAL BOTOL", 130), ("\u25a1", 700)], [("1", 70), ("TEH LEMON MADU PANAS \u25a1", 130)], [("2", 70), ("ROTI CANAI [\u221a]", 130)]])
+    assert items(f) == [(1.0, "AIR MINERAL BOTOL"), (1.0, "TEH LEMON MADU PANAS"), (2.0, "ROTI CANAI")]
+    # None, so that the model reads it, for a list this reader does not follow:
+    for rows in (
+            ["ORDER SLIP", "Table: 5", [("NASI LEMAK AYAM", 60), ("2", 620)], [("100 PLUS", 60), ("1", 620)], "Total Qty: 3"],  # the quantity at the right
+            ["SENARAI PESANAN", "Tarikh: 29/11/2026", [("Bil", 60), ("Perkara", 130), ("Kuantiti", 620)], [("1", 60), ("KERTAS A4", 130), ("20", 620)]],
+            ["ORDER LIST", "Date: 29/11/2026", "No Item Qty UOM", [("1", 60), ("BERAS WANGI 10KG", 130), ("5", 500), ("BAG", 620)]],  # numbered rows
+            ["Order List", "Table No: 4", "1 NASI GORENG KAMPUNG 2", "2 TEH O AIS 3", "3 ROTI CANAI 4"],  # numbered, with no head to say so
+            ["ORDER SLIP", "Table: 5", "2 NASI LEMAK AYAM", "--- DRINKS ---", "1 TEH TARIK"],  # a heading inside the list
+            head + [[("1", 70), ("KAILAN GORENG", 130)], [("MEE KANTONIS", 130)], [("1", 70), ("NASI PUTIH", 130)]],  # an item whose quantity was not read
+            kitchen + ["2 *TEH TARIK", "*MEE HOON GORENG", "1 *NASI AYAM"],  # the same on a slip that stars its items
+            head + [[("KAILAN GORENG", 130)], [("1", 70), ("NASI PUTIH", 130)]],  # and right under "Qty  Item"
+            ["ORDER SLIP", "Table: 5", "2 *NASI LEMAK AYAM", [("SILA DATANG LAGI", 300)]],  # the till's last words, which stand under no item
+            ["ORDER SLIP", "Table: 5", "2 NASI LEMAK AYAM", "END", "1 TEH TARIK"],  # an item after the list's end
+            ["ORDER SLIP", "Order No: 2231", "1 CHOCOLATE MOIST CAKE 1KG", "Total RM 85", "Deposit RM 50"],  # money with no decimals: a bill
+            ["Subject: Order list", "Date: 29/11/2026", "2 boxes were short and 1 carton arrived damaged."]):  # a label, not a title
+        assert read(rows) is None, rows
+    # a slip is one page: a bill with its slip, or a slip that runs on, is not read here and does not take the slip's name
+    slip = [_at(text, 60, 40 + 50 * n) for n, text in enumerate(["Order List", "Table No: 4", "2 TEH TARIK", "1 ROTI CANAI"])]
+    bill = [_at(text, 60, 40 + 50 * n) for n, text in enumerate(["TAX INVOICE", "Invoice No: SW-0045", "2 TEH TARIK 7.00", "Total 7.00"])]
+    assert orders.parse([{"page": 1, "lines": slip}]) and orders.parse([{"page": 1, "lines": bill}, {"page": 2, "lines": slip}]) is None
+    assert extract.name_form([{"page": 1, "lines": slip}]) == ("order", False)
+    assert extract.name_form([{"page": 1, "lines": slip}, {"page": 2, "lines": bill}]) == (None, False)
+
+
+def test_a_paper_with_prices_is_not_named_an_order_by_its_heading():
+    priced = "KEDAI MAKAN SERI WANGI SDN BHD\nOrder Check\nTable No: 5\n1 NASI LEMAK AYAM 12.50\nTotal 12.50"
+    cut_off = "KEDAI MAKAN SERI WANGI SDN BHD\nOrder Check\nTable No: 5\nGuest: 2\n1 NASI LEMAK AYAM\nSubtotal\nService Charge 10%\nTotal\nCash"
+    plain = "KEDAI MAKAN SERI WANGI SDN BHD\nOrder Check\nTable No: 5\nGuest: 2\n1 NASI LEMAK AYAM"
+    assert extract._heading_kind(priced) is None and extract._heading_kind(cut_off) is None and extract._heading_kind(plain) == "order"
+    assert extract.guess_type(cut_off) == "invoice" and extract.guess_type(plain) == "order"
+
+
+def test_each_row_of_an_order_gets_its_own_tick_by_where_it_stands():
+    """The same dish on two rows, and a name that begins with a number: the marks are joined to the rows by place."""
+    lines = [_at("1", 70, 100), _at("TEH TARIK", 130, 100), _at("2", 70, 150), _at("100 PLUS", 130, 150), _at("1", 70, 200), _at("TEH TARIK", 130, 200)]
+    lines[5]["struck"] = True
+    marks = [{"box": [[700, y], [730, y], [730, y + 24], [700, y + 24]], "checked": checked, "kind": "box", "row": list(extract._span(lines[k]))}
+             for k, y, checked in ((1, 100, False), (3, 150, True), (5, 200, True))]
+    pages = [{"page": 1, "width": 800, "height": 400, "lines": lines, "list_marks": marks}]
+    rows = [[list(extract._span(lines[k])) for k in pair] for pair in ((0, 1), (2, 3), (4, 5))]
+    for given in (rows, None):  # as the reader by position gives the rows, and as the model gives none
+        fields = {"items": [{"quantity": 1.0, "name": "TEH TARIK"}, {"quantity": 2.0, "name": "100 PLUS"}, {"quantity": 1.0, "name": "TEH TARIK"}]}
+        extract._order_marks(fields, pages, given)
+        assert [(i["ticked"], i["struck"]) for i in fields["items"]] == [(False, False), (True, False), (True, True)], given
+    # a page read upside down: the marks are turned with the lines they stand beside
+    turned = extract._upside_down(pages)
+    fields = {"items": [{"quantity": 1.0, "name": "TEH TARIK"}, {"quantity": 2.0, "name": "100 PLUS"}, {"quantity": 1.0, "name": "TEH TARIK"}]}
+    extract._order_marks(fields, turned, [[list(extract._span(turned[0]["lines"][k])) for k in pair] for pair in ((0, 1), (2, 3), (4, 5))])
+    assert [i["ticked"] for i in fields["items"]] == [False, True, True]
+
+
 def test_order_items_without_a_quantity_fail_the_check():
     fields = {"items": [{"quantity": 1.0, "name": "A"}, {"quantity": None, "name": "B"}]}
     assert extract.order_checks(fields)[0]["passed"] is False and "[2]" in extract.order_checks(fields)[0]["detail"]
     assert extract.order_checks({"items": []})[0]["passed"] is None
+    # a slip that prints a box to tick at the end of its rows: a row whose box was not found is said, not passed over
+    ticked = {"items": [{"quantity": 1.0, "name": "A", "ticked": True}, {"quantity": 1.0, "name": "B", "ticked": None}]}
+    assert [(c["name"], c["passed"]) for c in extract.order_checks(ticked)] == [("item_quantities", True), ("tick_boxes", False)]
+    assert "[2]" in extract.order_checks(ticked)[1]["detail"]
+    for same in (None, False):  # no row has a box, or every row has one: nothing to say
+        assert len(extract.order_checks({"items": [{"quantity": 1.0, "ticked": same}, {"quantity": 2.0, "ticked": same}]})) == 1
 
 
 def test_a_shadow_is_evened_out_and_a_clean_page_is_left_alone():
@@ -576,14 +673,18 @@ def test_pages_are_split_into_documents():
 
 def test_a_bundle_is_extracted_document_by_document(client, api_key, need_engine, fake_model):
     answers, prompts = fake_model
-    answers += [INVOICE, ORDER]
+    answers += [INVOICE]
     pdf = synth.scanned_pdf([INVOICE_LINES, ORDER_LINES])
     r = client.post("/v1/extract", files={"file": ("b.pdf", pdf, "application/pdf")}, data={"split": "true"},
                     headers=api_key)
     assert r.status_code == 200, r.text
     docs = r.json()["documents"]
     assert [(d["pages"], d["document_type"]) for d in docs] == [([1], "invoice"), ([2], "order")]
-    assert docs[0]["fields"]["total"] == 135.54 and docs[1]["fields"]["table"] == "01" and len(prompts) == 2
+    # the model is asked for the invoice only: the slip is read by where its lines stand, also on this scan, on which
+    # each quantity was read into the star of its item ("2*THAI ICED TEA")
+    assert docs[0]["fields"]["total"] == 135.54 and docs[1]["fields"]["table"] == "01" and len(prompts) == 1
+    assert docs[1]["read_by"] == "labels" and [(i["quantity"], i["name"], i["notes"]) for i in docs[1]["fields"]["items"]] == [
+        (1, "51.THAI FRAGRANT STEAMED RICE", None), (2, "THAI ICED TEA", "NO SUGAR")]
     assert r.json()["page_count"] == 2 and "fields" not in r.json()
 
 
