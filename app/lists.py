@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Optional
 
 import numpy as np
 
@@ -328,6 +329,70 @@ def brackets(img: np.ndarray, lines: list[dict]) -> list[dict]:
         near = sorted((abs(mid - at - shift), text) for mid, text in rows)
         b["label"] = max((text for gap, text in near if gap < near[0][0] + 0.25 * h), key=len) if near and near[0][0] < 0.6 * h else None
     return out
+
+
+def boxes(img: np.ndarray, lines: list[dict]) -> list[dict]:
+    """The small squares printed at the end of the rows of a list for a hand to tick, top to bottom, and whether
+    something is drawn in each. A square standing clean is found by its outline. A tick seldom stays inside
+    its square: where the pen runs over the edge the outline is no square any more, so once two clean squares
+    show where the column stands, the same place at the end of every other row is looked at as well."""
+    import cv2
+
+    from . import marks
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    H, W = gray.shape
+    found = [b for b in marks.checkboxes(img, lines) if b.get("label")]
+    if len(found) < 2:
+        return []
+
+    def place(b: dict) -> tuple:  # left, top, right, bottom
+        return b["box"][0][0], b["box"][0][1], b["box"][2][0], b["box"][2][1]
+
+    side = float(np.median([place(b)[2] - place(b)[0] for b in found]))
+    middle = float(np.median([(place(b)[0] + place(b)[2]) / 2 for b in found]))
+    found = [b for b in found if abs((place(b)[0] + place(b)[2]) / 2 - middle) < 1.5 * side
+             and 0.7 * side <= place(b)[2] - place(b)[0] <= 1.4 * side]
+    if len(found) < 2:
+        return []  # one square alone is not a column of them
+    # where the column stands at each height (a slip photographed at a slant: it drifts steadily down the page),
+    # and how far above or below the middle of its row a square sits
+    ys = np.array([(place(b)[1] + place(b)[3]) / 2 for b in found])
+    xs = np.array([(place(b)[0] + place(b)[2]) / 2 for b in found])
+    drift = np.polyfit(ys, xs, 1) if len(found) >= 3 and float(np.ptp(ys)) > 3 * side else np.array([0.0, float(np.median(xs))])
+    rows = [(sp, ln["text"]) for ln, sp in ((ln, _span(ln["box"])) for ln in lines)
+            if sp[2] < middle - 0.5 * side and len(ln["text"].strip()) > 2]
+    offsets = [min(((sp[1] + sp[3]) / 2 - y for sp, _ in rows), key=abs, default=0.0) for y in ys]
+    offset = float(np.median(offsets)) if offsets else 0.0
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 15) > 0
+    def row_of(b: dict) -> Optional[str]:  # the row a square stands at the end of: the nearest by height, not by reach
+        at = (place(b)[1] + place(b)[3]) / 2 + offset
+        near = min(rows, key=lambda r: abs((r[0][1] + r[0][3]) / 2 - at), default=None)
+        return near[1] if near is not None and abs((near[0][1] + near[0][3]) / 2 - at) < 0.8 * side else None
+
+    out = [{**b, "kind": "box", "label": row_of(b)} for b in found]
+    for sp, text in rows:
+        mid = (sp[1] + sp[3]) / 2 - offset  # where this row's square would sit
+        if any(abs((place(b)[1] + place(b)[3]) / 2 - mid) < 0.8 * side for b in out):
+            continue
+        if not (ys.min() - 4 * side <= mid <= ys.max() + 4 * side):
+            continue  # not beside the list
+        cx = float(np.polyval(drift, mid))
+        x0, y0, x1, y1 = int(cx - side / 2), int(mid - side / 2), int(cx + side / 2), int(mid + side / 2)
+        if x0 < 0 or y0 < 0 or x1 >= W or y1 >= H:
+            continue
+        reach = int(0.45 * side)
+        about = ink[max(y0 - reach, 0):y1 + reach, max(x0 - reach, 0):min(x1 + reach, W)]
+        pad = max(2, int(0.22 * side))
+        inside = ink[y0 + pad:y1 - pad, x0 + pad:x1 - pad]
+        edge = np.concatenate([ink[y0 - 2:y0 + 3, x0:x1].any(axis=0), ink[y1 - 2:y1 + 3, x0:x1].any(axis=0),
+                               ink[y0:y1, x0 - 2:x0 + 3].any(axis=1), ink[y0:y1, x1 - 2:x1 + 3].any(axis=1)])
+        if edge.mean() < 0.5:
+            continue  # no square stands at the end of this row (a remark under an item, a line that is no item)
+        filled = float(inside.mean()) if inside.size else 0.0
+        beyond = float(about.mean()) * about.size - float(ink[y0 - 2:y1 + 3, x0 - 2:x1 + 3].sum())  # ink outside the square
+        out.append({"box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "checked": filled > 0.06 or beyond > 0.12 * side * side,
+                    "fill": round(filled, 3), "label": text, "kind": "box"})
+    return sorted(out, key=lambda b: b["box"][0][1])
 
 
 def without_bracket_scraps(img: np.ndarray, lines: list[dict]) -> list[dict]:

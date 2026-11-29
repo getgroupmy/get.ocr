@@ -629,20 +629,41 @@ def test_an_order_slip_keeps_its_quantities_strokes_and_tick_brackets(client, ap
     boxes = [c for c in page["checkboxes"] if c.get("kind") == "brackets"]
     assert len(boxes) == 5 and [c["checked"] for c in boxes] == [False, False, False, True, False]
     assert "Siu Mai King" in boxes[3]["label"] and "Filtered Water" in boxes[4]["label"]
-    # as fields: the model reads the text; the stroke and the tick come from the paper
-    answers, _ = fake_model
-    answers.append({"title": "Order List", "order_number": None, "table": "2A", "guests": None, "date": "2026-11-25",
-                    "time": "8:19 PM", "staff": None, "service_type": None,
-                    "items": [{"quantity": 1, "name": "Stir-Fried Vege Sawi", "short_name": None, "notes": None},
-                              {"quantity": 1, "name": "Vegetarian Fried Rice", "short_name": None, "notes": None},
-                              {"quantity": None, "name": "Quarter Roasted Chicken", "short_name": None, "notes": None},
-                              {"quantity": 1, "name": "Siu Mai King", "short_name": None, "notes": None},
-                              {"quantity": 2, "name": "Filtered Water", "short_name": None, "notes": None}]})
+    # as fields: the slip is read by where its lines stand, with no model; the stroke and the tick come from the paper
+    answers, prompts = fake_model
     body = client.post("/v1/extract", files={"file": ("slip.png", slip, "image/png")}, data={"type": "order"}, headers=api_key).json()
+    assert (body["read_by"], body["model_calls"], prompts) == ("labels", 0, [])
+    assert (body["fields"]["title"], body["fields"]["table"], body["fields"]["date"], body["fields"]["time"]) == ("Order List", "2A", "2026-11-25", "8:19 PM")
     items = body["fields"]["items"]
+    assert [it["name"] for it in items] == ["Stir-Fried Vege Sawi", "Vegetarian Fried Rice", "Quarter Roasted Chicken", "Siu Mai King", "Filtered Water"]
     assert [(it["quantity"], it["struck"], it["ticked"]) for it in items] == [
         (1, True, False), (1, False, False), (1, True, False), (1, False, True), (2, False, False)]
-    assert body["checks"][0]["passed"] is True  # the quantity the model left out was taken from the line
+    assert body["checks"][0]["passed"] is True
+
+
+def test_an_order_check_gives_each_item_with_what_was_asked_of_it_and_whether_its_square_is_ticked(client, api_key, need_engine):
+    """The slip a table is given: a small square ends each row for the waiter to tick. A tick seldom stays inside
+    its square, and a square with a pen's stroke over its edge is no clean square to find."""
+    def read(picture, kind="auto"):
+        r = client.post("/v1/extract", files={"file": ("check.png", synth.png(picture), "image/png")}, data={"type": kind}, headers=api_key)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    body = read(synth.order_check())
+    assert (body["document_type"], body["read_by"], body["model_calls"], body["checks_passed"]) == ("order", "labels", 0, True)
+    f = body["fields"]
+    assert (f["title"], f["store"], f["staff"], f["table"], f["guests"], f["date"], f["time"]) == (
+        "Order Check", "SERI WANGI BANGSAR", "AINA BINTI OMAR", "13C", 2, "2026-11-29", "19:57:32")
+    assert f["order_number"] is None  # the number above the title stands with the seller's name: it is not the order's
+    assert [(it["quantity"], it["name"], it["notes"]) for it in f["items"]] == [(q, name, asked.strip("<>") if asked else None) for q, name, asked in synth.ORDER_CHECK]
+    assert [it["ticked"] for it in f["items"]] == [False] * 5 and not any(it["struck"] for it in f["items"])
+    # ticks that run out over the square's edge, a cross kept inside it, a scribble; in a blue pen and in a black one;
+    # on a slip that leans
+    for ticked, pen, lean in (({1: "tick", 3: "tick"}, (170, 70, 30), 0.0), ({0: "cross", 4: "scribble"}, (170, 70, 30), 0.0),
+                              ({2: "tick"}, (40, 40, 44), 0.0), ({n: "tick" for n in range(5)}, (170, 70, 30), 0.0), ({1: "tick"}, (170, 70, 30), 3.0)):
+        items = read(synth.order_check(ticked, pen=pen, lean=lean), "order")["fields"]["items"]
+        assert [it["ticked"] for it in items] == [n in ticked for n in range(5)], (ticked, pen, lean)
+        assert [it["name"] for it in items] == [name for _, name, _ in synth.ORDER_CHECK]
 
 
 def test_a_plain_page_gets_no_quantities_or_strokes(need_engine):

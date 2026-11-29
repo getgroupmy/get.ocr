@@ -442,7 +442,7 @@ A bank statement gives `bank_name`, `account_holder`, `account_number`, `currenc
 | `bank_statement`, `card_statement`, `ewallet_statement` | Bank, credit card and e-wallet statements, read as a table. On a card statement the balance is what is owed, so spending raises it | `running_balances`, `balance_reconciles`, `printed_totals` |
 | `payslip` | Salary slip | `earnings_sum`, `deductions_sum`, `net_pay` |
 | `utility_bill` | Electricity, water, internet, phone bill | `total_due` |
-| `order` | Kitchen or counter order list | `item_quantities` |
+| `order` | Kitchen or counter order list, table order check | `item_quantities` |
 | `table` | Any table with a row of column headings, read by position without the model | `column_totals` |
 | `custom` | Anything else: you name the fields | none |
 
@@ -882,13 +882,23 @@ Names are lower case letters, digits and `_`, at most 40 fields. There is nothin
 `checks` is empty and `checks_passed` is `null`; `not_found_in_text` still lists values the model
 gave that are not printed.
 
-An order list (the slip a restaurant prints for the kitchen: items and quantities, no prices) gives
-`title`, `order_number`, `table`, `guests`, `date`, `time`, `staff`, `service_type` and `items` (each
-with `quantity`, `name`, `short_name`, `notes`). `auto` takes a document for an order list when it
-names a table or how it is served and prints no prices. Its one check, `item_quantities`, says
-whether every item has a quantity; there are no amounts to add up.
+An order list (the slip a restaurant prints for the kitchen, or lays on the table as an "Order
+Check": items and quantities, no prices) gives `title`, `order_number`, `table`, `guests`, `date`,
+`time`, `staff`, `service_type`, `store` and `items` (each with `quantity`, `name`, `short_name`,
+`notes`). Its one check, `item_quantities`, says whether every item has a quantity; there are no
+amounts to add up.
 
-Three things on such a slip come from the paper, not from the model:
+It is read by where its lines stand, with no model asked (`read_by` is `labels`): the title, the
+labelled values after it ("Table # 13C", "Guest # 2", "Date :29/11/2026", "Order Time :19:57:32",
+"By : ...", "Store : ..."), and then the list, a quantity and an item on each row. A line under
+an item is what was asked of it ("<NO PRAWN FLOSS>", "NO SUGAR"), given as `notes`, or the item
+again under the kitchen's shorter name, given as `short_name`. What stands above the title is the
+seller's (a company's name, its numbers) and is not the order's; a number under the title is the
+order's. A paper with prices is a bill and is not read as an order. A slip this reader cannot
+follow (no title, no list) goes to the model as before, and `auto` takes a paper for an order
+list when its title says so, or when it names a table or how it is served and prints no prices.
+
+Three things on such a slip come from the paper itself:
 
 - **A quantity standing alone** in front of an item ("1   Siu Mai King") is often missed by the
   line finder. The place in front of each line is read on its own and the quantity put back; it
@@ -896,9 +906,12 @@ Three things on such a slip come from the paper, not from the model:
 - **A pen stroke through a quantity** (the kitchen crossing an item off): the line gets
   `"struck": true` and the item `"struck": true`. The digit under the stroke is told by
   comparing it with the digits printed cleanly on the same slip.
-- **The `[ ]` printed at the end of a row:** each item gets `"ticked"` true or false (null when
-  the slip prints no such box). With `marks=true` they are also listed under `checkboxes` with
-  `"kind": "brackets"`.
+- **The `[ ]` or the small square printed at the end of a row:** each item gets `"ticked"` true or
+  false (null when the slip prints no such box). A tick seldom stays inside its square, and a
+  square with a pen's stroke over its edge is no clean square to find: once two clean squares show
+  where the column stands, the same place at the end of every other row is looked at too. A cross
+  in a square that the reader takes for the letter X is left out of the item's name. With
+  `marks=true` the typed ones are also listed under `checkboxes` with `"kind": "brackets"`.
 
 **Statements are read as a table, not by the model.** The transactions are taken from where the words
 sit on the page: a row starts with a date, its amounts are placed in the deposit, withdrawal or
@@ -1102,7 +1115,10 @@ the NAS: treat a failed call as "no text yet", not as a blocker.
   on by default; evenly lit pictures and scans are left as they are). This and the detection
   setting for small lone characters were tuned on a single photo of an order list, where they
   recovered a quantity that was missed in the shadow. Other photos are untested.
-- **Order lists** are read by the model and have only been run against a stand-in, not the real model.
+- **Order lists** are read by position on the two builds seen so far (a kitchen's "Order List" and a table's
+  "Order Check", one real photo of each); a slip of another build goes to the model, which has only been run
+  against a stand-in, not the real model. Ticks in drawn squares were tried on drawn slips only (a tick over
+  the edge, a cross, a scribble, in a blue and in a black pen): the one real photo has every square empty.
   The quantities, pen strokes and `[ ]` were built on one real photo of a slip (4 missing
   quantities put back, 2 strokes and 5 empty brackets found) and a made-up one. On 52 other
   documents (50 scanned forms, a card statement, a receipt; 2,794 lines) no line changed. Limits:

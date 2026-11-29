@@ -11,7 +11,7 @@ import json
 import re
 from datetime import date
 
-from . import doctypes, headings, insurance, licence, llm, mykad, permits, roadtax, statement, tables, vehicle
+from . import doctypes, headings, insurance, licence, llm, mykad, orders, permits, roadtax, statement, tables, vehicle
 from .config import get_settings
 from .errors import ApiError
 
@@ -47,7 +47,7 @@ STATEMENT_SCHEMA = _obj({
 
 ORDER_SCHEMA = _obj({
     "title": _STR, "order_number": _STR, "table": _STR, "guests": _NUM, "date": _STR, "time": _STR, "staff": _STR,
-    "service_type": _STR,
+    "service_type": _STR, "store": _STR,
     "items": {"type": "array", "items": _obj({"quantity": _NUM, "name": _STR, "short_name": _STR, "notes": _STR})},
 })
 PAYSLIP_SCHEMA = _obj({
@@ -98,6 +98,7 @@ was ordered and has no prices.
 - time is the time of day as printed (for example "9:04 PM"); it is not part of date.
 - staff is the waiter, cashier or server named on the slip.
 - service_type is how the order is served, as printed (for example "Dine In", "Take Away").
+- store is the outlet or branch named on the slip after a label such as "Store" or "Outlet"; null when none is.
 - items: one entry per ordered item, in order. quantity is the number printed in front of it. name is the item as \
 printed, without the quantity and without a leading "*". When a second line repeats the item under a shorter \
 name, that line is short_name; put a short name that runs over two lines together. notes are the remarks printed \
@@ -130,7 +131,7 @@ not the bank.
 - period_start and period_end are the first and last day the statement covers. When only a statement date is \
 printed, that is period_end and period_start is null."""
 
-_ORDER_WORDS = re.compile(r"order list|order slip|kitchen order|\bk\.?o\.?t\b|table no|dine[ -]?in|take[ -]?away|"
+_ORDER_WORDS = re.compile(r"order list|order slip|order check|kitchen order|\bk\.?o\.?t\b|table (?:no|#)|dine[ -]?in|take[ -]?away|"
                           r"tapau|bungkus|waiter|\bpax\b|\bguests?\b", re.I)
 _PAYSLIP_WORDS = re.compile(r"pay ?slip|slip gaji|penyata gaji|salary slip|net pay|gaji bersih|basic (?:salary|pay)|"
                             r"gaji pokok|\bkwsp\b|\bepf\b|\bsocso\b|\bperkeso\b|\bpcb\b", re.I)
@@ -760,7 +761,7 @@ def _upside_down(pages: list[dict]) -> list[dict]:
 _SALES = (("credit_note", r"credit\s*note|nota\s*kredit"), ("debit_note", r"debit\s*note|nota\s*debit"),
           ("delivery_order", r"delivery\s*order|pesanan\s*penghantaran"), ("purchase_order", r"purchase\s*order|pesanan\s*belian"),
           ("quotation", r"quotation|sebut\s*harga"), ("invoice", r"invoice|invois"), ("receipt", r"receipt|resit"),
-          ("payslip", r"pay\s*slip|slip\s*gaji|salary\s*slip|penyata\s*gaji"), ("order", r"order\s*list|senarai\s*pesanan"))
+          ("payslip", r"pay\s*slip|slip\s*gaji|salary\s*slip|penyata\s*gaji"), ("order", r"order\s*(?:list|check|slip)|kitchen\s*order|senarai\s*pesanan"))
 # a sales paper's own number, as a label with its value: "Invoice No: INV-17", "No. Resit : 0042"
 _OWN_NUMBER = re.compile(r"^(?:tax\s+)?(?P<en>invoice|receipt|quotation|credit\s*note|debit\s*note|delivery\s*order|purchase\s*order)"
                          r"\s*(?:no|number|num|#)\b\.?|^no\.?\s*(?P<ms>invois|resit|sebut\s*harga)\b", re.I)
@@ -833,7 +834,8 @@ def _is(kind: str, test):  # noqa: ANN001, ANN202
 # in this order; the licence test says which of the two cards it is
 NAMERS = (_is("vehicle_registration", vehicle.is_certificate), _is("road_tax", roadtax.is_disc), licence.card_kind,
           _is("mykad", mykad.is_card), _is("driver_permit", permits.is_permit), _is("vehicle_inspection", permits.is_inspection),
-          _is("insurance_endorsement", insurance.is_endorsement), _is("motor_insurance", insurance.is_motor))
+          _is("insurance_endorsement", insurance.is_endorsement), _is("motor_insurance", insurance.is_motor),
+          _is("order", orders.is_slip))
 
 
 def _form_of(lines: list) -> Optional[str]:
@@ -897,7 +899,9 @@ def _own_print(read):  # noqa: ANN001, ANN202
 FORMS = {kind: _own_print(read) for kind, read in {
     "vehicle_registration": vehicle.parse, "road_tax": roadtax.parse, "vocational_licence": _licence("vocational_licence"),
     "driving_licence": _licence("driving_licence"), "mykad": mykad.parse, "driver_permit": permits.evp,
-    "vehicle_inspection": permits.inspection, "motor_insurance": insurance.parse}.items()}
+    "vehicle_inspection": permits.inspection, "motor_insurance": insurance.parse, "order": orders.parse}.items()}
+# a kind that the model reads where its reader by position cannot follow the paper: an order slip of another build
+MODEL_TOO = ("order",)
 
 
 def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict] = None,
@@ -923,7 +927,7 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
             kind = _guess_pack(texts)
             # the words point at a form whose own test said the pages are not it; where no test could
             # look (no lines with their places at all), the words stand
-            if kind in FORMS and any(p.get("lines") for p in looked):
+            if kind in FORMS and kind not in MODEL_TOO and any(p.get("lines") for p in looked):
                 kind = "invoice"
     else:
         kind = wanted
@@ -940,6 +944,14 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
              "repaired": 0, "method": "table"}
     elif kind in STATEMENT_TYPES:
         r = _statement(pages, texts, kind)
+    elif form is not None and kind == "order":
+        # an order slip read by position: its items and labelled values from the lines, and what a hand added to
+        # the paper (a stroke through a quantity, a tick at the end of a row) from the picture, as when the model reads it
+        bad_dates = []
+        fields = _clean(form["fields"], ORDER_SCHEMA, bad_dates)
+        _order_marks(fields, pages)
+        r = {"document_type": kind, "fields": fields, "checks": order_checks(fields), "attempts": 0, "bad_dates": bad_dates,
+             "truncated": False, "list_key": "items", "repaired": 0, "method": "labels", "dates": ()}
     elif form is not None:
         # a form this service knows: each value is taken from its place on the page, no model is asked
         bad_dates: list[str] = []

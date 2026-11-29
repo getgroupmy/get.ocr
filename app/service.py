@@ -145,7 +145,8 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                                 for c in codes.find(image)]
             if page.image is not None and options.get("extract") in ("order", "auto") and any(
                     ln.get("struck") or ln["text"][:1].isdigit() for ln in lines):
-                out["list_marks"] = lists.brackets(page.image, lines)  # for an order list: which rows are ticked
+                # for an order list: which rows are ticked, in a typed [ ] or a drawn square at the row's end
+                out["list_marks"] = lists.brackets(page.image, lines) + lists.boxes(page.image, lines)
             if (options.get("marks") or options.get("preview")) and not office:
                 image = page.image if page.image is not None else doc.page(n, use_text_layer=False).image
                 scale = out["width"] / image.shape[1]

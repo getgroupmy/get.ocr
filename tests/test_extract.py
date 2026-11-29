@@ -366,18 +366,63 @@ def test_order_list_is_told_from_a_receipt():
 
 
 def test_extracts_an_order_list(client, api_key, need_engine, fake_model):
+    """An order slip is read by where its lines stand, without the model; a slip the reader cannot follow goes to the model."""
     answers, prompts = fake_model
-    answers.append(ORDER)
     r = client.post("/v1/extract", files={"file": ("o.png", synth.image_bytes(ORDER_LINES), "image/png")}, headers=api_key)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["document_type"] == "order" and body["model_calls"] == 1 and "order list" in prompts[0][1]
-    assert body["fields"]["items"][1] == {"quantity": 2.0, "name": "THAI ICED TEA", "short_name": None, "notes": "NO SUGAR",
-                                           "struck": False, "ticked": None}
-    assert body["fields"]["date"] == "2026-11-24" and body["fields"]["table"] == "01"
+    assert (body["document_type"], body["read_by"], body["model_calls"]) == ("order", "labels", 0) and prompts == []
+    assert {k: v for k, v in body["fields"].items() if k != "items"} == {**{k: v for k, v in ORDER.items() if k != "items"}, "store": None}
+    assert body["fields"]["items"] == [{**item, "quantity": float(item["quantity"]), "struck": False, "ticked": None} for item in ORDER["items"]]
     assert body["checks"] == [{"name": "item_quantities", "passed": True, "detail": "all 2 item(s) have a quantity"}]
     assert body["checks_passed"] is True and body["not_found_in_text"] == []
     assert body["sources"]["order_number"]["box"]
+    assert client.post("/v1/ocr", files={"file": ("o.png", synth.image_bytes(ORDER_LINES), "image/png")}, headers=api_key).json()["document_type"] == "order"
+    # no title on the slip: the reader by position does not take it, the words still say what it is, and the model reads it
+    untitled = [ln for ln in ORDER_LINES if "Order List" not in ln]
+    answers.append({**ORDER, "title": None})
+    body = client.post("/v1/extract", files={"file": ("o.png", synth.image_bytes(untitled), "image/png")}, headers=api_key).json()
+    assert (body["document_type"], body["read_by"], body["model_calls"]) == ("order", "model", 1) and "order list" in prompts[0][1]
+    assert body["fields"]["items"][1] == {"quantity": 2.0, "name": "THAI ICED TEA", "short_name": None, "notes": "NO SUGAR",
+                                           "struck": False, "ticked": None}
+
+
+def test_an_order_slip_is_read_by_where_its_lines_stand():
+    from app import orders
+
+    def read(rows):  # rows of (text, x) pieces, one row under another
+        lines = [_at(text, x, 40 + 50 * n) for n, row in enumerate(rows) for text, x in (row if isinstance(row, list) else [(row, 60)])]
+        return orders.parse([{"page": 1, "lines": lines}]), lines
+
+    # the slip a table is given: the seller's lines above the title, labelled values, "Qty Item", the items with what
+    # was asked of them in angle brackets, and the time it was printed at its foot
+    check = ["KEDAI MAKAN SERI WANGI SDN BHD (123456-X)", "(#990011)", "Order Check", "Store :SERI WANGI BANGSAR", [("By :", 60), ("AINA BINTI OMAR", 160)],
+             [("Order Time :19:57:32", 60), ("Date:29/11/2026", 500)], [("Table # 13C", 60), ("Guest # 2", 600)], [("Qty", 60), ("Item", 130)],
+             [("1", 70), ("KAILAN GORENG (BAWANG PUTIH)", 130)], [("1", 70), ("MEE KANTONIS", 130)], [("<AYAM SAHAJA>", 130)],
+             [("2", 70), ("NASI LEMAK AYAM KARI", 130)], [("<TANPA SAMBAL>", 130)], [("<KUAH ASING>", 130)], [("1", 70), ("AIR MINERAL BOTOL", 130)], "7:58:16PM"]
+    out, lines = read(check)
+    f = out["fields"]
+    assert {k: v for k, v in f.items() if k != "items"} == {
+        "title": "Order Check", "order_number": None, "table": "13C", "guests": 2.0, "date": "2026-11-29", "time": "19:57:32",
+        "staff": "AINA BINTI OMAR", "service_type": None, "store": "SERI WANGI BANGSAR"}  # the number above the title is the seller's
+    assert [(i["quantity"], i["name"], i["notes"]) for i in f["items"]] == [
+        (1.0, "KAILAN GORENG (BAWANG PUTIH)", None), (1.0, "MEE KANTONIS", "AYAM SAHAJA"), (2.0, "NASI LEMAK AYAM KARI", "TANPA SAMBAL KUAH ASING"),
+        (1.0, "AIR MINERAL BOTOL", None)]
+    assert orders.is_slip(lines) and extract.identify([{"page": 1, "lines": lines}], ["\n".join(ln["text"] for ln in lines)]) == "order"
+    # the kitchen's slip: decorated title, its number under it, the item's shorter name on a second line, a remark on a third
+    out, _ = read(ORDER_LINES)
+    assert out["fields"] == {**ORDER, "guests": 2.0, "store": None,
+                             "items": [{**item, "quantity": float(item["quantity"])} for item in ORDER["items"]]}
+    # a paper with prices is a bill, a letter is a letter, and a seller's address above the title is no item of the list
+    assert read(["Order Check", "Table # 5", [("1", 70), ("NASI LEMAK", 130), ("12.50", 600)], "Total 12.50"])[0] is None
+    assert read(["Dear Sir,", "We refer to your order list of 3 March.", "2 boxes were short."])[0] is None
+    out, _ = read(["12 JALAN TELAWI 3", "59100 KUALA LUMPUR", "Order List", "Table No: 4", "2 TEH TARIK", "1 ROTI CANAI"])
+    assert [i["name"] for i in out["fields"]["items"]] == ["TEH TARIK", "ROTI CANAI"] and out["fields"]["table"] == "4"
+    # a line under the list that is no remark ends it: the count of the items, the till's last words
+    out, _ = read(["Order List", "Table No: 4", "2 TEH TARIK", "KURANG MANIS", "Total Items: 2", "Thank you"])
+    assert out["fields"]["items"] == [{"quantity": 2.0, "name": "TEH TARIK", "short_name": None, "notes": "KURANG MANIS"}]
+    # a title and no list under it is nothing this reader takes
+    assert read(["Order List", "Table No: 4"])[0] is None
 
 
 def test_order_items_without_a_quantity_fail_the_check():
