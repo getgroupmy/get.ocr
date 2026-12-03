@@ -6,17 +6,17 @@
 #
 # It starts at boot, before anyone logs in, runs as you (not root), and is
 # restarted by macOS if it ever stops. Asks for your Mac password once (sudo).
-# Port: 8090 by default, so it sits beside get.ekyc (8080). Change with OCR_PORT=… in front.
+# Port: 8090, so it sits beside get.ekyc (8080), or the one it is already installed on. Change with OCR_PORT=… in front.
 set -euo pipefail
 
 [ "$(uname)" = Darwin ] || { echo "This is for macOS (the Mac mini)."; exit 1; }
 [ "$(id -u)" != 0 ] || { echo "Run it as yourself, not with sudo: it asks for the password itself."; exit 1; }
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 ME="$(id -un)"
 APP=my.getride.ocr
-DIR=/Library/LaunchDaemons
-PORT="${OCR_PORT:-8090}"
+DIR="/Library/LaunchDaemons"
+WHO="$REPO/scripts/who_answers.sh"  # says which service answers on a port: this one, another, or nothing
 
 stop() {
   sudo launchctl bootout "system/$APP" 2>/dev/null || true
@@ -35,6 +35,23 @@ fi
 [ -x "$REPO/.venv/bin/uvicorn" ] || { echo "No $REPO/.venv/bin/uvicorn: set up the virtualenv first (README, Mac mini)."; exit 1; }
 [ -f "$REPO/.env" ] || { echo "No $REPO/.env: create it first (README, Mac mini)."; exit 1; }
 grep -q '^OCR_DATA_DIR=' "$REPO/.env" || { echo "Add OCR_DATA_DIR=./data to $REPO/.env first (README, Mac mini)."; exit 1; }
+[ -f "$WHO" ] || { echo "No $WHO: this checkout is incomplete (see: git status)."; exit 1; }
+PORT="$(bash "$WHO" --port)" || exit 1  # OCR_PORT, else the port it is installed on, else 8090
+
+# Several services run on this Mac, each on its own port. Where another one answers on this port, say so
+# before anything is changed, rather than install get.ocr there and wait for an answer.
+ans=0; said="$(bash "$WHO" "$PORT")" || ans=$?  # 0 get.ocr, 1 another service, 2 nothing
+if [ "$ans" = 1 ]; then
+  echo "$said"
+  free=""
+  for p in 8091 8092 8093 8094 8095 8096 8097 8098 8099; do
+    if [ "$(bash "$WHO" --word "$p")" = none ]; then free="$p"; break; fi
+  done
+  echo "Nothing was changed. Each service needs a port of its own: move the other one to another port, or install"
+  echo "get.ocr on a free one${free:+, for example: OCR_PORT=$free ./scripts/install_service.sh}"
+  echo "(and point the public hostname in Cloudflare at that port)."
+  exit 1
+fi
 
 echo "Asking for your Mac password to install the startup service…"
 sudo -v
@@ -80,14 +97,35 @@ if fdesetup isactive >/dev/null 2>&1; then
   echo "! FileVault is on: after a reboot the Mac waits for your password at the login screen before anything starts."
 fi
 
+# Only this service's own answer counts: another service on the port would answer too, and say all is well.
+# Another answer is no reason to stop waiting: on a Mac a program of the same user that listens on every address
+# with the same port number can run beside get.ocr, and answers on 127.0.0.1 for as long as get.ocr is still starting.
 printf "Waiting for the server"
+began=$SECONDS; ans=2; said=""; other=""
 for _ in $(seq 1 30); do
-  if curl -fs "localhost:$PORT/health" >/dev/null; then
-    echo; curl -s "localhost:$PORT/health"; echo
-    echo "✓ Running. It now starts by itself at boot and restarts if it stops."
-    exit 0
-  fi
+  ans=0; said="$(bash "$WHO" "$PORT")" || ans=$?
+  case "$ans" in
+    0)
+      echo; curl -q -s --noproxy 127.0.0.1 "127.0.0.1:$PORT/health" || true; echo
+      if [ -n "$other" ]; then
+        echo "! While get.ocr was starting, this was seen on port $PORT:"
+        echo "$other"
+        echo "  It listens on the same port number as get.ocr. Give one of the two a port of its own."
+      fi
+      echo "✓ Running. It now starts by itself at boot and restarts if it stops."
+      exit 0 ;;
+    1) other="$said" ;;
+  esac
   printf "."; sleep 2
 done
-echo; echo "✗ The server has not answered after 60 s. Last lines of $REPO/server.log:"; tail -20 "$REPO/server.log"
+echo
+if [ "$ans" = 1 ]; then
+  echo "$said"
+  echo "✗ get.ocr is installed, but after $((SECONDS - began)) s it is still not get.ocr that answers on port $PORT. If the log"
+  echo "  below says the address is already in use, another service holds the port: give one of the two a port of"
+  echo "  its own (for get.ocr: OCR_PORT=… in front of this command), then run this again."
+else
+  echo "✗ The server has not answered after $((SECONDS - began)) s."
+fi
+echo "Last lines of $REPO/server.log:"; tail -20 "$REPO/server.log"
 exit 1
