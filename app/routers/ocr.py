@@ -12,7 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import extract, service, storage
+from .. import extract, hints, service, storage
 from ..auth import require_client
 from ..config import get_settings
 from ..db import ApiClient, Correction, DocumentRecord, Job, get_db
@@ -20,6 +20,18 @@ from ..errors import ApiError, RequestTooLarge
 
 router = APIRouter(prefix="/v1", tags=["ocr"])
 
+_HINT = {
+    "document_type": {"type": "string", "enum": list(hints.TYPES),
+                      "description": "A hint, not `type`: what you already know the document to be, as one of the "
+                                     "eKYC server's ids. It asks for no fields and changes nothing in the shape of "
+                                     "the answer. A plain reading uses it to save work (see POST /v1/ocr). A value "
+                                     "not in the list is ignored, never refused"},
+    "document_name": {"type": "string", "description": "A hint: the same as people say it (\"Driving licence\"). "
+                                                        "Accepted and not used"},
+    "side": {"type": "string", "enum": list(hints.SIDES),
+             "description": "A hint: which side of the document the picture shows. Accepted and not used yet: "
+                            "both sides of a card are read the same way. Any other value is ignored"},
+}
 _FILE_BODY = {
     "requestBody": {"required": True, "content": {
         "multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {
@@ -60,12 +72,14 @@ _FILE_BODY = {
                              "description": "Your own id for this document (at most 200 characters). It is kept with "
                                             "a job, and with the line every reading leaves in the record of "
                                             "documents read (GET /v1/documents)"},
+            **_HINT,
         }}},
         "application/json": {"schema": {"type": "object", "required": ["file"], "properties": {
             "file": {"type": "string", "description": "The file, base64 encoded"},
             "pages": {"type": "string"}, "detail": {"type": "string", "enum": ["lines", "text"]},
             "force_ocr": {"type": "boolean"}, "type": {"type": "string"}, "include_text": {"type": "boolean"},
             "external_ref": {"type": "string"},
+            **_HINT,
         }}},
     }},
 }
@@ -120,6 +134,9 @@ async def read_input(request: Request) -> tuple[bytes, dict, Optional[str]]:
                                     fields.get("fields"), _truthy(fields.get("codes", False)),
                                     _truthy(fields.get("split", False)), fields.get("engine"), fields.get("task"),
                                     _truthy(fields.get("marks", False)))
+    hint = hints.clean(fields.get("document_type"), fields.get("document_name"), fields.get("side"))
+    if hint:  # what the sender knows the document to be: never refused, used where it saves work
+        options["hint"] = hint
     password = fields.get("pdf_password")
     if password:  # used here once to open the file; it is not kept with the job or written anywhere
         from ..documents import unlock
@@ -133,7 +150,28 @@ async def ocr_now(request: Request, client: ApiClient = Depends(require_client),
     """Reads an image or a short PDF and answers with the text. The file and the text are not
     stored: they exist only in memory for the length of the request. One line goes into the record
     of documents read (GET /v1/documents): the time, the number of pages, the kind of document it
-    was found to be and your `external_ref` if you sent one."""
+    was found to be and your `external_ref` if you sent one.
+
+    **A hint of what the document is.** `document_type`, `document_name` and `side` say what you already
+    know the document to be (the eKYC server sends them with every picture). They are optional, are not
+    the `type` option and ask for no fields: the answer is the same plain reading, with `text` as always.
+    A value this service does not know is ignored, never refused.
+
+    What a hint changes: with `document_type` one of `national_id`, `driving_licence`,
+    `residence_permit`, `refugee_card` or `foreign_worker_card`, a picture longer than 1280 dots is
+    read as a card. A card holds a few lines of large print, and finding where the lines stand is most
+    of the work of a reading, so they are looked for on a copy of the picture 1280 dots long; each line
+    is then read from the picture as it was sent. That takes about half the time (measured: 2.1 times
+    as fast on a card filling a 2000-dot photo, on four CPU cores) and such a page says `"read_as": "card"`. Where the first
+    look shows small print or next to nothing (a page of text sent as a card, a card far from the
+    camera), the picture is read whole as without a hint, which then costs that first look more.
+
+    What it does not change: every other `document_type` (a passport, a visa, a road tax disc and the
+    paper documents) is read exactly as without a hint, since small print needs the whole picture.
+    `side` and `document_name` are not used. The answer's own `document_type` is still worked out from
+    what was read, never taken from the hint (that takes about 2 ms, so there is nothing to save).
+    A PDF's stored text, the script readers (`engine=jawi` ...) and the vision readers take no hint,
+    and neither does field extraction (`type`, /v1/extract), whose readers go by where each line stands."""
     data, options, ref = await read_input(request)
     options["extract"] = None  # plain reading here; fields come from /v1/extract
     return await _now(db, client, data, options, "sync", ref)

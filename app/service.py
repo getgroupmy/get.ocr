@@ -14,7 +14,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from . import codes, crypto, engine, extract, gaps, jawi, lists, marks, scripts, signatures, storage, vision, webhooks
+from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, scripts, signatures, storage, vision, webhooks
 from .config import get_settings
 from .db import ApiClient, Correction, DocumentRecord, Job, Route, Seen, Usage, session_scope, utcnow
 from .documents import Document, parse_pages
@@ -119,7 +119,12 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                             if page.text_lines is not None:
                                 lines = lines + [{**a, "added": True} for a in added]
             else:
-                lines, upright, turned = engine.read_upright(page.image, script)
+                # told it is a card, and asked for its text only: its lines are looked for on a smaller copy
+                as_card = engine.read_card(page.image) if not script and not options.get("extract") \
+                    and hints.is_card(options.get("hint")) else None
+                if as_card is not None:
+                    out["read_as"] = "card"
+                lines, upright, turned = as_card or engine.read_upright(page.image, script)
                 if turned:  # the page lay on its side: positions are given on the page turned upright
                     page.image = upright
                     out.update(width=upright.shape[1], height=upright.shape[0], rotated=turned)
