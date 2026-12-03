@@ -15,7 +15,7 @@ set -euo pipefail
 REPO="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 ME="$(id -un)"
 APP=my.getride.ocr
-DIR=/Library/LaunchDaemons
+DIR="/Library/LaunchDaemons"
 WHO="$REPO/scripts/who_answers.sh"  # says which service answers on a port: this one, another, or nothing
 
 stop() {
