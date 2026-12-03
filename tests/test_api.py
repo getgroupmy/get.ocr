@@ -19,6 +19,8 @@ def wait_for(client, key, job_id, timeout=60):
 
 def test_health_needs_no_key_and_checks_one_when_sent(client, api_key):
     assert client.get("/health").json()["engine"] == "pp-ocr"
+    # it says which service it is: another service's installer waiting on the same port must not take this answer for its own
+    assert client.get("/health").json()["service"] == "get.ocr" and list(client.get("/health").json())[0] == "service"
     assert client.get("/health", headers=api_key).json()["key"] == "ok"
     assert client.get("/health", headers={"X-API-Key": "ok_wrong"}).status_code == 401
 

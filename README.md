@@ -316,9 +316,10 @@ On the Mac mini, from `~/get.ocr`:
   `rate_limited` beyond that).
 - **Activity log.** Creating, revoking and changing clients is recorded with the time and the
   address it came from, shown under "Activity in this console" and at `GET /admin/api/audit`.
-- **Watching it.** `GET /health` needs no key and reports `status`, `ocr`, `extraction`,
+- **Watching it.** `GET /health` needs no key and reports `service`, `status`, `ocr`, `extraction`,
   `vision_reader`, `jawi`, `queue` and `disk_free_gb`; point any uptime checker at it. Nothing in the
-  service sends alerts by itself.
+  service sends alerts by itself. `service` is always `"get.ocr"`: where several services run on one
+  machine, a script that waits for one of them can tell by it which one answered on a port.
 - **Tests on GitHub.** `.github/workflows/tests.yml` runs the tests on Python 3.9 and 3.12 for every
   pull request and push to `main`.
 
@@ -1000,7 +1001,8 @@ Every error is `{"error": "<code>", "message": "<text>"}`.
 | 503 | `engine_unavailable` | The OCR engine did not load on the server |
 | 503 | `extraction_unavailable` | The model server is not running, or the model is not installed |
 
-`GET /health` needs no key. Send `X-API-Key` with it to check that a key works (401 if not).
+`GET /health` needs no key. Send `X-API-Key` with it to check that a key works (401 if not). Its
+`"service": "get.ocr"` says which service answered.
 
 Keep the app working when this service is off, as get-ride's `docs/NAS.md` asks of anything on
 the NAS: treat a failed call as "no text yet", not as a blocker.
