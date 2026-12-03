@@ -9,8 +9,9 @@ WHO="$(CDPATH= cd -- "$(dirname "$0")" && pwd)/who_answers.sh"  # says which ser
 ok=1
 say() { printf '%s %s\n' "$1" "$2"; }
 # The HTTP status an address answers with; 000 where there is no answer. The settings file some keep for curl in
-# their home folder is read here (it may name the proxy that leads outside), so the two settings in it that would
-# change a status are undone: a redirect is not followed, and an error status is still told.
+# their home folder is read here (it may name the proxy that leads outside), so two settings in it are undone: a
+# redirect is not followed, and an error status is still told. (A file that sets head or dump-header still changes
+# what is told here.)
 status() {
   local code
   code="$(curl -s --no-location --no-fail -m 20 -o /dev/null -w '%{http_code}' "$@" || true)"
