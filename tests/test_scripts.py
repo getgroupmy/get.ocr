@@ -34,27 +34,30 @@ PUBLIC = {"/health": (200, OURS), "/admin": (200, "<html>the console</html>"), "
 def answering(*answers, status=200, routes=None, at=0, slow=0.0, headers=None):
     """A stand-in service on a free port of this machine, or on the port `at`. It answers every path with the next of
     `answers`, and with the last of them from then on: a text, or None for a connection closed without a word
-    (nothing is there yet). `routes` gives a path an answer of its own, as (status, text). `slow`: the seconds it
-    takes over each of `answers`; `headers`: what it sends with them. Gives the port."""
+    (nothing is there yet). `routes` gives a path an answer of its own, as (status, text) or (status, text, where it
+    sends the caller on to). `slow`: the seconds it takes over each of `answers`; `headers`: what it sends with
+    them. Gives the port."""
     left = list(answers)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
+            more = dict(headers or {})
             if routes and self.path in routes:
-                code, text = routes[self.path]
+                code, text, *on = routes[self.path]
+                more = {"Location": on[0]} if on else {}
             elif left:
                 code, text = status, (left.pop(0) if len(left) > 1 else left[0])
+                if slow:
+                    time.sleep(slow)
             else:
                 code, text = 404, ""
             if text is None:
                 self.close_connection = True
                 return
-            if slow and not (routes and self.path in routes):
-                time.sleep(slow)
             data = text.encode()
             self.send_response(code)
             self.send_header("Content-Length", str(len(data)))
-            for name, value in (headers or {}).items():
+            for name, value in more.items():
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
@@ -97,6 +100,9 @@ def test_only_this_services_own_answer_is_taken_for_it(client):
     with answering(client.get("/health").text) as port:  # what the service itself answers
         assert who(port, "--word") == (0, "ours") and who(port) == (0, f"✓ get.ocr answers at http://127.0.0.1:{port}/health")
         assert who(f"http://127.0.0.1:{port}/", "--word") == (0, "ours")  # an address in place of a port
+    with answering(routes={"/health": (200, OURS)}) as port:  # the health address itself: /health is not added twice
+        for address in (f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/health", f"http://127.0.0.1:{port}/health/"):
+            assert who(address) == (0, f"✓ get.ocr answers at http://127.0.0.1:{port}/health"), address
     for body in (OURS, BEFORE, BEFORE.replace("degraded", "ok")):
         with answering(body) as port:
             assert who(port, "--word") == (0, "ours"), body
@@ -146,9 +152,10 @@ def test_a_port_is_asked_without_the_owners_curl_settings(tmp_path):
         rc.write_text("location\n")  # a service that sends the caller on to get.ocr is not get.ocr
         with answering("", status=302, headers={"Location": f"http://127.0.0.1:{port}/health"}) as elsewhere:
             assert who(elsewhere, "--word", **home) == (0, "other")
-        # an address is asked with that file (it may name the proxy that leads outside); its answer is still taken bare
-        rc.write_text("include\n")
-        assert who(f"http://127.0.0.1:{port}", "--word", **home) == (0, "ours")
+        # An address is asked with that file: it may name the proxy that leads outside (here the stand-in is that
+        # proxy, and answers for a name that leads nowhere). Its answer is still taken bare.
+        rc.write_text(f'proxy = "http://127.0.0.1:{port}"\ninclude\n')
+        assert who("http://ocr.example.test", "--word", **home) == (0, "ours")
 
 
 def test_the_port_asked_is_a_port():
@@ -267,6 +274,12 @@ def test_the_installer_waits_for_this_service_and_no_other(mac):
     with answering(None, None, None, OURS) as port:
         code, said, _ = mac.run("install_service.sh", port=port)
     assert code == 0 and "✓ Running" in said and "While get.ocr was starting" not in said, said
+    with answering(None, *[None] * 29, OURS) as port:  # it is given thirty turns, a minute as before, and no more
+        code, said, _ = mac.run("install_service.sh", port=port)
+    assert code == 0 and "✓ Running" in said, said
+    with answering(None, *[None] * 30, OURS) as port:
+        code, said, _ = mac.run("install_service.sh", port=port)
+    assert code == 1 and "has not answered after" in said and "✓ Running" not in said, said
     # an install over a version from before the service named itself, which the new one replaces
     with answering(BEFORE, OURS) as port:
         code, said, _ = mac.run("install_service.sh", port=port)
@@ -299,6 +312,12 @@ def test_the_update_waits_for_this_service_and_no_other(mac):
     with answering(None, None, OURS) as port:  # as after every restart: nothing answers until the service has started
         code, said, _ = mac.run("update.sh", port=port)
     assert code == 0 and "✓ Updated" in said and "While get.ocr was starting" not in said, said
+    with answering(*[None] * 29, OURS) as port:  # it is given thirty turns, a minute as before, and no more
+        code, said, _ = mac.run("update.sh", port=port)
+    assert code == 0 and "✓ Updated" in said, said
+    with answering(*[None] * 30, OURS) as port:
+        code, said, _ = mac.run("update.sh", port=port)
+    assert code == 1 and "has not answered after" in said and "✓ Updated" not in said, said
     with answering(other, other, OURS) as port:  # another program with the same port number answers while get.ocr starts
         code, said, _ = mac.run("update.sh", port=port)
     assert code == 0 and "✓ Updated" in said and "While get.ocr was starting" in said and other in said, said
@@ -325,7 +344,8 @@ def test_the_public_check_takes_only_this_services_answer(mac):
         code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside))
     assert code == 0 and f"✓ The service answers on this Mac (port {port})" in said and "Ready:" in said, said
     with answering(routes=PUBLIC) as outside:  # the helper takes a public name as check_public.sh does, without https:// in front
-        assert mac.run("who_answers.sh", "ocr.example.test", PUBLIC_PORT=str(outside))[:2] == (0, "✓ get.ocr answers at https://ocr.example.test/health\n")
+        for name in ("ocr.example.test", "ocr.example.test/", "ocr.example.test/health"):
+            assert mac.run("who_answers.sh", name, PUBLIC_PORT=str(outside))[:2] == (0, "✓ get.ocr answers at https://ocr.example.test/health\n"), name
     # the public name leads to another service, which answers 200 as well
     with answering(OURS) as port, answering(routes={**PUBLIC, "/health": (200, OTHERS[1][0])}) as outside:
         code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside))
@@ -336,6 +356,26 @@ def test_the_public_check_takes_only_this_services_answer(mac):
     assert code == 1 and "Another service answers on this Mac" in said and "✓" not in said, said
     code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=closed_port())
     assert code == 1 and "does not answer on this Mac" in said and "✓" not in said, said
+    with answering(OURS) as port:  # nothing answers at the public address: said as no answer, once
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(closed_port()))
+    assert code == 1 and "/health answered 000, not this service" in said and "000000" not in said and "Ready:" not in said, said
+
+
+def test_the_public_check_tells_each_status_as_it_is_whatever_the_owners_curl_settings(mac, tmp_path):
+    """The requests to the public address read the settings file some keep for curl (it may name the proxy that
+    leads outside). With "follow redirects" in it, a console behind a sign-in page was reported as readable by
+    anyone, "stop the service"; with "fail on errors", the 401 of a service that asks for its key as 401000."""
+    home = {"HOME": str(tmp_path), "CURL_HOME": str(tmp_path)}
+    (tmp_path / ".curlrc").write_text("fail\n")
+    with answering(OURS) as port, answering(routes=PUBLIC) as outside:
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside), **home)
+    assert code == 0 and "asks for a token" in said and "The API asks for a key" in said and "Ready:" in said, said
+    (tmp_path / ".curlrc").write_text("location\n")
+    behind = {**PUBLIC, "/admin": (302, "", "/signin"), "/admin/api/clients": (302, "", "/signin"), "/signin": (200, "<html>sign in</html>")}
+    with answering(OURS) as port, answering(routes=behind) as outside:
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside), **home)
+    assert code == 0 and "The console is not reachable from outside" in said and "answers 302" in said and "Ready:" in said, said
+    assert "readable from outside" not in said
 
 
 def test_a_service_installed_on_a_port_of_its_own_is_asked_there(mac):

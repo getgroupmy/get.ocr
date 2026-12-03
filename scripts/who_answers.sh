@@ -32,21 +32,23 @@ is_port() {
 
 # The port when none is given. A get.ocr installed on a port of its own is asked there, not on 8090.
 port="${OCR_PORT:-}"
-plist=/Library/LaunchDaemons/my.getride.ocr.plist  # the startup job install_service.sh writes
+plist="/Library/LaunchDaemons/my.getride.ocr.plist"  # the startup job install_service.sh writes
 unread=""
-if [ -z "$port" ] && [ -r "$plist" ]; then
+if [ -z "$port" ] && [ -e "$plist" ]; then
   # What follows --port among the job's arguments: on the same line, as install_service.sh writes it, or on the
   # next, as a tool that writes the file anew lays it out.
   after=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    if [ "$after" = 0 ]; then
-      case "$line" in
-        *'<string>--port</string>'*) after=1; line="${line#*<string>--port</string>}" ;;
-        *) continue ;;
-      esac
-    fi
-    case "$line" in *'<string>'*) port="${line#*<string>}"; port="${port%%<*}"; break ;; esac
-  done < "$plist"
+  if [ -r "$plist" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ "$after" = 0 ]; then
+        case "$line" in
+          *'<string>--port</string>'*) after=1; line="${line#*<string>--port</string>}" ;;
+          *) continue ;;
+        esac
+      fi
+      case "$line" in *'<string>'*) port="${line#*<string>}"; port="${port%%<*}"; break ;; esac
+    done < "$plist"
+  fi
   is_port "$port" || { port=""; unread=1; }
 fi
 port="${port:-8090}"
@@ -61,9 +63,9 @@ if [ "$only_port" = 1 ]; then echo "$port"; exit 0; fi
 at="${1:-$port}"
 wait="${WHO_ANSWERS_TIMEOUT:-5}"
 direct=""
-case "$at" in
-  http://*|https://*) url="${at%/}/health" ;;
-  *[!0-9]*) url="https://${at%/}/health" ;;  # a name, as check_public.sh takes one: its public address
+case "$at" in  # (an address may come with /health on its end already, as check_public.sh prints it)
+  http://*|https://*) at="${at%/}"; url="${at%/health}/health" ;;
+  *[!0-9]*) at="${at%/}"; url="https://${at%/health}/health" ;;  # a name, as check_public.sh takes one: its public address
   *)
     # A port of this Mac, at the address get.ocr listens on. Not "localhost": that name also means ::1, where
     # another program may listen on the same port number without being in get.ocr's way. Never through a proxy.
