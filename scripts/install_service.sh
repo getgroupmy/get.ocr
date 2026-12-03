@@ -17,6 +17,7 @@ ME="$(id -un)"
 APP=my.getride.ocr
 DIR=/Library/LaunchDaemons
 PORT="${OCR_PORT:-8090}"
+WHO="$REPO/scripts/who_answers.sh"  # says which service answers on a port: this one, another, or nothing
 
 stop() {
   sudo launchctl bootout "system/$APP" 2>/dev/null || true
@@ -35,6 +36,17 @@ fi
 [ -x "$REPO/.venv/bin/uvicorn" ] || { echo "No $REPO/.venv/bin/uvicorn: set up the virtualenv first (README, Mac mini)."; exit 1; }
 [ -f "$REPO/.env" ] || { echo "No $REPO/.env: create it first (README, Mac mini)."; exit 1; }
 grep -q '^OCR_DATA_DIR=' "$REPO/.env" || { echo "Add OCR_DATA_DIR=./data to $REPO/.env first (README, Mac mini)."; exit 1; }
+[ -f "$WHO" ] || { echo "No $WHO: this checkout is incomplete (see: git status)."; exit 1; }
+
+# Several services run on this Mac, each on its own port. Where another one answers on this port, get.ocr
+# cannot start there: say so before anything is changed, rather than install it and wait for an answer.
+if [ "$(bash "$WHO" --word "$PORT")" = other ]; then
+  bash "$WHO" "$PORT" || true
+  echo "Nothing was changed. Give get.ocr a port of its own, for example: OCR_PORT=8091 ./scripts/install_service.sh"
+  echo "(then run update.sh and check_public.sh with the same OCR_PORT=…, and point the public hostname in"
+  echo "Cloudflare at that port), or move the other service to another port."
+  exit 1
+fi
 
 echo "Asking for your Mac password to install the startup service…"
 sudo -v
@@ -80,13 +92,20 @@ if fdesetup isactive >/dev/null 2>&1; then
   echo "! FileVault is on: after a reboot the Mac waits for your password at the login screen before anything starts."
 fi
 
+# Only this service's own answer counts: another service on the port would answer too, and say all is well.
 printf "Waiting for the server"
 for _ in $(seq 1 30); do
-  if curl -fs "localhost:$PORT/health" >/dev/null; then
-    echo; curl -s "localhost:$PORT/health"; echo
-    echo "✓ Running. It now starts by itself at boot and restarts if it stops."
-    exit 0
-  fi
+  case "$(bash "$WHO" --word "$PORT")" in
+    ours)
+      echo; curl -s --noproxy 127.0.0.1 "127.0.0.1:$PORT/health"; echo
+      echo "✓ Running. It now starts by itself at boot and restarts if it stops."
+      exit 0 ;;
+    other)
+      echo; bash "$WHO" "$PORT" || true
+      echo "✗ get.ocr is installed but cannot take port $PORT: another service holds it. Give one of the two another"
+      echo "  port (for get.ocr: OCR_PORT=8091 ./scripts/install_service.sh), then run this again."
+      exit 1 ;;
+  esac
   printf "."; sleep 2
 done
 echo; echo "✗ The server has not answered after 60 s. Last lines of $REPO/server.log:"; tail -20 "$REPO/server.log"

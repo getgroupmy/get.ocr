@@ -6,20 +6,24 @@ set -uo pipefail
 HOST="${1:-}"; [ -n "$HOST" ] || { echo "Usage: $0 <public hostname>, for example: $0 ocr.getcdn.link"; exit 1; }
 HOST="${HOST#https://}"; HOST="${HOST%%/*}"
 PORT="${OCR_PORT:-8090}"
+WHO="$(cd "$(dirname "$0")" && pwd)/who_answers.sh"  # says which service answers: this one, another, or nothing
 ok=1
 say() { printf '%s %s\n' "$1" "$2"; }
+[ -f "$WHO" ] || { echo "No $WHO: this checkout is incomplete (see: git status)."; exit 1; }
 
-if curl -fs -m 5 "http://localhost:$PORT/health" >/dev/null; then say "✓" "The service answers on this Mac (port $PORT)."
-else say "✗" "The service does not answer on this Mac at port $PORT. Start it first: ./scripts/install_service.sh"; exit 1; fi
+case "$(bash "$WHO" --word "$PORT")" in
+  ours) say "✓" "The service answers on this Mac (port $PORT)." ;;
+  other) say "✗" "Another service answers on this Mac at port $PORT, not get.ocr. See what it says: ./scripts/who_answers.sh $PORT"; exit 1 ;;
+  *) say "✗" "The service does not answer on this Mac at port $PORT. Start it first: ./scripts/install_service.sh"; exit 1 ;;
+esac
 
-code="$(curl -s -m 20 -o /tmp/ocr-public-health.$$ -w '%{http_code}' "https://$HOST/health" || echo 000)"
-if [ "$code" = 200 ] && grep -q '"engine"' /tmp/ocr-public-health.$$; then say "✓" "https://$HOST/health answers from outside."
+code="$(curl -s -m 20 -o /dev/null -w '%{http_code}' "https://$HOST/health" || echo 000)"
+if [ "$code" = 200 ] && [ "$(WHO_ANSWERS_TIMEOUT=20 bash "$WHO" --word "https://$HOST")" = ours ]; then say "✓" "https://$HOST/health answers from outside."
 else
   ok=0; say "✗" "https://$HOST/health answered $code, not this service."
   echo "    In Cloudflare Zero Trust > Networks > Tunnels > the tunnel that runs on this Mac > Public Hostname,"
   echo "    add: subdomain '${HOST%%.*}', domain '${HOST#*.}', service HTTP, URL localhost:$PORT. Then run this again."
 fi
-rm -f /tmp/ocr-public-health.$$
 
 code="$(curl -s -m 20 -o /dev/null -w '%{http_code}' "https://$HOST/admin" || echo 000)"
 api="$(curl -s -m 20 -o /dev/null -w '%{http_code}' "https://$HOST/admin/api/clients" || echo 000)"
