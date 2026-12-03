@@ -106,7 +106,7 @@ for _ in $(seq 1 30); do
   ans=0; said="$(bash "$WHO" "$PORT")" || ans=$?
   case "$ans" in
     0)
-      echo; curl -s --noproxy 127.0.0.1 "127.0.0.1:$PORT/health" || true; echo
+      echo; curl -q -s --noproxy 127.0.0.1 "127.0.0.1:$PORT/health" || true; echo
       if [ -n "$other" ]; then
         echo "! While get.ocr was starting, this was seen on port $PORT:"
         echo "$other"

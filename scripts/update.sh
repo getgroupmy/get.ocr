@@ -21,7 +21,7 @@ for _ in $(seq 1 30); do
   ans=0; said="$(bash "$WHO" "$PORT")" || ans=$?  # 0 get.ocr, 1 another service, 2 nothing
   case "$ans" in
     0)
-      curl -s --noproxy 127.0.0.1 "127.0.0.1:$PORT/health" || true; echo
+      curl -q -s --noproxy 127.0.0.1 "127.0.0.1:$PORT/health" || true; echo
       if [ -n "$other" ]; then
         echo "! While get.ocr was starting, this was seen on port $PORT:"
         echo "$other"
