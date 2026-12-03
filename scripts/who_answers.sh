@@ -79,9 +79,9 @@ esac
 # follow a redirect to another service. An address is asked with that file, as the other requests of
 # check_public.sh are (it may name the proxy that leads outside). Two settings in it are undone for an address:
 # headers in front of the answer (--no-include), and every answer saved under the name its address ends in
-# (remote-name-all: "-o -" sends this one to standard output all the same, and has to stand before the address).
-# A file that sets output, remote-name or head still makes a healthy get.ocr at an address "another service":
-# only -q leaves those out, and the proxy with them.
+# (remote-name-all: "-o -" sends this one to standard output all the same). A file that sets output, remote-name
+# or head still makes a healthy get.ocr at an address "another service": only -q leaves those out, and the proxy
+# with them.
 out="$(curl ${direct:+-q} -s --no-include -o - ${direct:+--noproxy 127.0.0.1} -m "$wait" -w '\n%{http_code}' "$url" 2>/dev/null || true)"
 nl='
 '
