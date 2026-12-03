@@ -103,6 +103,7 @@ def test_only_this_services_own_answer_is_taken_for_it(client):
     with answering(routes={"/health": (200, OURS)}) as port:  # the health address itself: /health is not added twice
         for address in (f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/health", f"http://127.0.0.1:{port}/health/"):
             assert who(address) == (0, f"✓ get.ocr answers at http://127.0.0.1:{port}/health"), address
+        assert who(f"http://127.0.0.1:{port}/healthz", "--word") == (0, "other")  # only a whole /health on the end is taken for it
     # nor is a host that is itself named "health" cut off its address (the stand-in is the proxy that leads to it)
     with answering(routes={"http://health/health": (200, OURS)}) as proxy:
         for address in ("http://health", "http://health/", "http://health/health", "http://health/health/"):
