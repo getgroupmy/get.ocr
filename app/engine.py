@@ -5,6 +5,8 @@ set with OCR_ENGINE. One page is read at a time; each reading already uses
 every core."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import difflib
 import logging
 import re
@@ -19,6 +21,12 @@ NAME = "pp-ocr"
 BLURRY, DARK = 40.0, 50.0  # below these a picture is reported as blurry or dark; first guesses, not tuned
 _STROKES = "一丨丿乙亅｜|—–-_~^`'‘’,.·"  # alone on a line: the edge of a box or a bracket, a rule, a speck
 LONE_CHARACTER = 0.75  # a line of one character is kept only when the model is this sure of it
+# A card (an identity card, a licence) holds a few lines of large print. Finding where the lines stand is most
+# of the work of a reading and grows with the size of the picture, so the lines of a picture said to be a card
+# are looked for on a smaller copy of it; each line is then read from the picture as it was sent.
+CARD_SIDE = 1280  # the longer side of the copy the lines of a card are looked for on
+CARD_SMALLEST = 15.0  # a line lower than this many dots on that copy is small print: no card, or one far from the camera
+_find_at: contextvars.ContextVar = contextvars.ContextVar("find_at", default=None)
 _rapid = None
 _failed = False
 _load_lock = threading.Lock()
@@ -474,7 +482,58 @@ def under_a_stamp(img: np.ndarray, lines: list[dict]) -> list[dict]:
     return [ln for row in _rows(out) for ln in row]
 
 
-def read_upright(img: np.ndarray, script: Optional[str] = None) -> tuple[list[dict], np.ndarray, float]:
+@contextlib.contextmanager
+def _finding_at(eng, side: Optional[int]):  # noqa: ANN001, ANN202
+    """While it lasts, the lines of a picture are looked for on a copy no longer than `side`. Held under
+    _run_lock. Where the library keeps this somewhere else than it did, pictures are looked over whole."""
+    det = None
+    if side:
+        try:
+            det = eng._load_det_model()
+            old = det.limit_side_len, det.limit_type
+        except Exception:  # noqa: BLE001 - an internal of the library
+            log.debug("the size lines are looked for at could not be set", exc_info=True)
+            det = None
+    if det is None:
+        yield
+        return
+    det.limit_side_len, det.limit_type = side, "max"
+    try:
+        yield
+    finally:
+        det.limit_side_len, det.limit_type = old
+
+
+def _is_a_card(lines: list[dict], scale: float) -> bool:
+    """Were these lines, found on a copy `scale` times the picture, large print all of them, as a card's are?
+    Small print among them, or next to nothing read, and the picture is better looked over whole."""
+    heights = []
+    for ln in lines:
+        if len(ln["text"].strip()) >= 3:
+            box = np.array(ln["box"], dtype=np.float32)
+            heights.append(min(float(np.linalg.norm(box[1] - box[0])), float(np.linalg.norm(box[3] - box[0]))) * scale)
+    return len(heights) >= 3 and min(heights) >= CARD_SMALLEST
+
+
+def read_card(img: np.ndarray) -> Optional[tuple[list[dict], np.ndarray, float]]:
+    """read_upright for a picture its sender says is a card, its lines looked for on a copy no longer than
+    CARD_SIDE and read from the picture itself: the same text in about half the time. None where that would
+    not do, and the picture is to be read as any other: it is no larger than the copy, or its first reading
+    shows small print or next to nothing (a page of text sent as a card, a card far from the camera)."""
+    longest = max(img.shape[:2])
+    if longest <= CARD_SIDE:
+        return None
+    token = _find_at.set(CARD_SIDE)
+    try:
+        first = read(img)
+        if not _is_a_card(first, CARD_SIDE / longest):
+            return None
+        return read_upright(img, first=first)
+    finally:
+        _find_at.reset(token)
+
+
+def read_upright(img: np.ndarray, script: Optional[str] = None, first: Optional[list] = None) -> tuple[list[dict], np.ndarray, float]:
     """Read a picture, turned upright first when it lies on its side or its head, and straightened
     when it is tilted. Returns the lines, the picture as it was read, and how far it was turned
     clockwise: 0, 90, 180 or 270 degrees, or a number in between for a tilted page (356.5 is a
@@ -484,8 +543,10 @@ def read_upright(img: np.ndarray, script: Optional[str] = None) -> tuple[list[di
     once more in that colour alone and the surer reading of each line is kept. A card's hologram
     lies over its print in colours; in the colour of the card itself (blue for an identity card) the
     hologram is as light as the card and the dark print stands clear of it. A real card's name read
-    "SATHISKUNAR AR" in full colour reads "SATHISKUMAR AL" in blue."""
-    lines, upright, turned = _read_upright(img, script)
+    "SATHISKUNAR AR" in full colour reads "SATHISKUMAR AL" in blue.
+
+    `first`: the picture as already read, to save reading it again."""
+    lines, upright, turned = _read_upright(img, script, first)
     if not script and any(ln["confidence"] < 0.97 and len(ln["text"]) >= 3 for ln in lines):
         colour = ground_colour(upright, lines)
         if colour is not None:
@@ -496,8 +557,8 @@ def read_upright(img: np.ndarray, script: Optional[str] = None) -> tuple[list[di
     return lines, upright, turned
 
 
-def _read_upright(img: np.ndarray, script: Optional[str] = None) -> tuple[list[dict], np.ndarray, float]:
-    first = read(img, script)
+def _read_upright(img: np.ndarray, script: Optional[str] = None, first: Optional[list] = None) -> tuple[list[dict], np.ndarray, float]:
+    first = read(img, script) if first is None else first
     lean = tilt(first) if not sideways(first) else 0.0
     if lean:
         # The lines are read well enough at a slope, but rows that slope run into each other when
@@ -589,7 +650,7 @@ def read(img: np.ndarray, script: Optional[str] = None) -> list[dict]:
     if get_settings().even_lighting:
         evened = even_lighting(img)
         img = img if evened is None else evened
-    with _run_lock:
+    with _run_lock, _finding_at(eng, _find_at.get()):
         # The library remembers the switches of its last call, so every call names them all.
         r = eng(img, use_det=True, use_cls=True, use_rec=True, text_score=0.5)
         # It gives no line at all where it could read nothing, which is every Jawi line: ask

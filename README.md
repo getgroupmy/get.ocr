@@ -377,6 +377,42 @@ Form fields besides `file`:
 | `pages` | PDF pages to read, like `1-3,7`. Default: all |
 | `detail` | `lines` (default) or `text` to leave the lines out |
 | `force_ocr` | `true` reads PDF pages as pictures even when they carry text |
+| `document_type`, `document_name`, `side` | A hint of what the document is, see below. Optional; an unknown value is ignored, never refused |
+
+**A hint of what the document is.** The eKYC server (get.ekyc) sends what it knows with every
+picture: `document_type` (its own id: `passport`, `visa`, `national_id`, `residence_permit`,
+`refugee_card`, `foreign_worker_card`, `driving_licence`, `international_driving_permit`,
+`medical_report`, `vehicle_inspection`, `vehicle_registration`, `road_tax`, `vehicle_insurance`,
+`ehailing_vehicle_permit`, `taxi_permit`), `document_name` ("Driving licence") and `side` (`front`
+or `back`). This is not the `type` option: no fields are read, and the answer is the same plain
+reading with its `text`.
+
+- **What it changes.** A picture longer than 1280 dots whose `document_type` is `national_id`,
+  `driving_licence`, `residence_permit`, `refugee_card` or `foreign_worker_card` is read as a card:
+  its lines are looked for on a copy 1280 dots long and each is then read from the picture as sent.
+  Finding the lines is about 85% of a reading of a 2000-dot photo, and a card's print is large
+  enough to be found on the copy. Such a page says `"read_as": "card"`.
+- **How much faster.** Measured on made-up identity cards in a 2000 × 1500 JPEG (the size get.ekyc
+  sends), 4 CPU cores, the median of 5 readings, with the same text as without the hint:
+
+  | Picture | No hint | Hint | |
+  |---|---|---|---|
+  | Card filling the photo | 1.22 s | 0.59 s | 2.1× |
+  | Card 80% of the width | 2.35 s | 0.62 s | 3.8× |
+  | Card leaning 4°, soft | 3.59 s | 1.85 s | 1.9× |
+  | Card on its side | 4.66 s | 1.78 s | 2.6× |
+  | Card on its head | 3.70 s | 1.16 s | 3.2× |
+  | Card only 30% of the width | 2.21 s | 2.87 s | 0.8× |
+
+  The last row is the price of a hint that does not fit: where the first look shows small print or
+  next to nothing (a card far from the camera, a page of text sent as a card), the picture is read
+  whole as without a hint, after that first look. Not measured on real cards: none are kept here.
+- **What it does not change.** The other kinds are read exactly as without a hint: a passport, a
+  visa and a road tax disc carry small print, and the rest are pages of paper. `side` and
+  `document_name` are taken and not used. The answer's `document_type` is still worked out from what
+  was read, never from the hint: that takes about 2 ms of a reading, so there was nothing to save.
+  Field extraction (`type`, `/v1/extract`), a PDF's stored text and the script and vision readers
+  take no hint.
 
 The same call with JSON instead of a form, for callers that hold the file as base64:
 
