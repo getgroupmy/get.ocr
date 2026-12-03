@@ -88,9 +88,9 @@ def proxied() -> dict:
     return {"http_proxy": dead, "HTTP_PROXY": dead, "all_proxy": dead, "ALL_PROXY": dead, "NO_PROXY": "", "no_proxy": ""}
 
 
-def who(at, *flags, **env) -> tuple:
+def who(at, *flags, cwd=None, **env) -> tuple:
     r = subprocess.run(["bash", str(SCRIPTS / "who_answers.sh"), *flags, str(at)], capture_output=True, text=True, timeout=60,
-                       env={**os.environ, **LOCAL, **env})
+                       env={**os.environ, **LOCAL, **env}, cwd=cwd)
     return r.returncode, r.stdout.strip()
 
 
@@ -103,6 +103,10 @@ def test_only_this_services_own_answer_is_taken_for_it(client):
     with answering(routes={"/health": (200, OURS)}) as port:  # the health address itself: /health is not added twice
         for address in (f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/health", f"http://127.0.0.1:{port}/health/"):
             assert who(address) == (0, f"✓ get.ocr answers at http://127.0.0.1:{port}/health"), address
+    # nor is a host that is itself named "health" cut off its address (the stand-in is the proxy that leads to it)
+    with answering(routes={"http://health/health": (200, OURS)}) as proxy:
+        for address in ("http://health", "http://health/", "http://health/health", "http://health/health/"):
+            assert who(address, http_proxy=f"http://127.0.0.1:{proxy}") == (0, "✓ get.ocr answers at http://health/health"), address
     for body in (OURS, BEFORE, BEFORE.replace("degraded", "ok")):
         with answering(body) as port:
             assert who(port, "--word") == (0, "ours"), body
@@ -156,6 +160,9 @@ def test_a_port_is_asked_without_the_owners_curl_settings(tmp_path):
         # proxy, and answers for a name that leads nowhere). Its answer is still taken bare.
         rc.write_text(f'proxy = "http://127.0.0.1:{port}"\ninclude\n')
         assert who("http://ocr.example.test", "--word", **home) == (0, "ours")
+        # nor is it saved under the name its address ends in, in the folder the script is called from
+        rc.write_text(f'proxy = "http://127.0.0.1:{port}"\nremote-name-all\n')
+        assert who("http://ocr.example.test", "--word", cwd=tmp_path, **home) == (0, "ours") and not (tmp_path / "health").exists()
 
 
 def test_the_port_asked_is_a_port():
@@ -230,12 +237,13 @@ class Mac:
         self.env = {**os.environ, **LOCAL, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}"}
         self.env.pop("OCR_PORT", None)
 
-    def run(self, script: str, *args, port=None, near="", **env) -> tuple:
-        """`near`: called by its path from the checkout, in a shell where CDPATH is set to this."""
+    def run(self, script: str, *args, port=None, near="", cwd=None, **env) -> tuple:
+        """`near`: called by its path from the checkout, in a shell where CDPATH is set to this. `cwd`: the folder
+        it is called from, where that is to be known."""
         done = len(self.calls.read_text()) if self.calls.exists() else 0
         env = {**self.env, **env, **({"OCR_PORT": str(port)} if port is not None else {}), **({"CDPATH": near} if near else {})}
         r = subprocess.run(["bash", f"scripts/{script}" if near else str(self.repo / "scripts" / script), *args],
-                           capture_output=True, text=True, timeout=120, env=env, cwd=self.repo if near else None)
+                           capture_output=True, text=True, timeout=120, env=env, cwd=self.repo if near else cwd)
         return r.returncode, r.stdout + r.stderr, (self.calls.read_text() if self.calls.exists() else "")[done:]
 
 
@@ -376,6 +384,37 @@ def test_the_public_check_tells_each_status_as_it_is_whatever_the_owners_curl_se
         code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside), **home)
     assert code == 0 and "The console is not reachable from outside" in said and "answers 302" in said and "Ready:" in said, said
     assert "readable from outside" not in said
+    # "save every answer under the name its address ends in": a healthy get.ocr was "not this service", and a file
+    # named health was left in the folder the check was called from
+    (tmp_path / ".curlrc").write_text("remote-name-all\n")
+    with answering(OURS) as port, answering(routes=PUBLIC) as outside:
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside), cwd=tmp_path, **home)
+    assert code == 0 and "answers from outside" in said and "Ready:" in said and not (tmp_path / "health").exists(), said
+    # The proxy that leads outside, named in that file and nowhere else: every request to the public address goes
+    # through it (the stand-in is that proxy; it is asked what the stand-in Mac's curl makes of the public address).
+    through = {"http://127.0.0.1:9" + path: answer for path, answer in PUBLIC.items()}
+    with answering(OURS) as port, answering(routes=through) as proxy:
+        (tmp_path / ".curlrc").write_text(f'proxy = "http://127.0.0.1:{proxy}"\n')
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, **{**home, "NO_PROXY": "", "no_proxy": ""})
+    assert code == 0 and "answers from outside" in said and "asks for a token" in said and "Ready:" in said, said
+
+
+def test_the_public_check_does_not_wait_for_ever():
+    """An address that takes the call and never says a word: each request of the check has a limit. Five of them at
+    twenty seconds are too long to try here, so this holds the script to the limit by its text."""
+    asks = [line for line in (SCRIPTS / "check_public.sh").read_text().splitlines() if "%{http_code}" in line]
+    assert len(asks) == 1 and " -m 20 " in asks[0], asks
+
+
+def test_the_answer_is_shown_whatever_the_owners_curl_settings(mac, tmp_path):
+    """The installer and the update show get.ocr's answer once it is there. That request too is made without the
+    settings file some keep for curl: a setting there sent the answer into a file, and an empty line was shown."""
+    home, stray = {"HOME": str(tmp_path), "CURL_HOME": str(tmp_path)}, tmp_path / "answer.txt"
+    (tmp_path / ".curlrc").write_text(f'output = "{stray}"\n')
+    with answering(OURS) as port:
+        for script, good in (("install_service.sh", "✓ Running"), ("update.sh", "✓ Updated")):
+            code, said, _ = mac.run(script, port=port, **home)
+            assert code == 0 and good in said and OURS in said and not stray.exists(), (script, said)
 
 
 def test_a_service_installed_on_a_port_of_its_own_is_asked_there(mac):
@@ -409,9 +448,24 @@ def test_a_service_installed_on_a_port_of_its_own_is_asked_there(mac):
         code, said, _ = mac.run("who_answers.sh", "--port")
         assert code == 0 and said.startswith("8090\n") and "no port could be read from it: asking 8090" in said, said
         assert "OCR_PORT must be" not in said
-    code, said, _ = mac.run("update.sh")  # (what answers on 8090 of the machine the test runs on is not this test's matter)
+    # (what answers on 8090 of the machine the test runs on is not this test's matter)
+    code, said, _ = mac.run("who_answers.sh", WHO_ANSWERS_TIMEOUT="1")  # the owner asking by hand is told as well
+    assert said.count("no port could be read from it: asking 8090") == 1, said
+    code, said, _ = mac.run("update.sh", WHO_ANSWERS_TIMEOUT="1")
     assert said.count("no port could be read") == 1, said
     assert "no port could be read" not in mac.run("who_answers.sh", "--word", str(closed_port()))[1]
+
+
+def test_a_startup_job_that_cannot_be_opened_is_told(mac):
+    """The job is there, so get.ocr is installed, on a port this user cannot read: the usual port is asked and that
+    is said, as for a job no port can be read from. Asked without a word, another service's answer on the usual
+    port was reported as get.ocr's failure."""
+    mac.job.write_text("<string>--port</string><string>8123</string>\n")
+    mac.job.chmod(0)
+    if os.access(mac.job, os.R_OK):
+        pytest.skip("this user opens every file (root): nothing here cannot be opened")
+    code, said, _ = mac.run("who_answers.sh", "--port")
+    assert code == 0 and said.startswith("8090\n") and said.count("no port could be read from it: asking 8090") == 1, said
 
 
 def test_the_scripts_find_their_checkout_in_a_shell_with_cdpath(mac):

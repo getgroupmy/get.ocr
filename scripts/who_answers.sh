@@ -64,7 +64,8 @@ at="${1:-$port}"
 wait="${WHO_ANSWERS_TIMEOUT:-5}"
 direct=""
 case "$at" in  # (an address may come with /health on its end already, as check_public.sh prints it)
-  http://*|https://*) at="${at%/}"; url="${at%/health}/health" ;;
+  http://*|https://*)  # (/health is cut off the end of a path only: a host that is itself named "health" keeps its name)
+    at="${at%/}"; case "$at" in *://*/health) at="${at%/health}" ;; esac; url="$at/health" ;;
   *[!0-9]*) at="${at%/}"; url="https://${at%/health}/health" ;;  # a name, as check_public.sh takes one: its public address
   *)
     # A port of this Mac, at the address get.ocr listens on. Not "localhost": that name also means ::1, where
@@ -76,8 +77,12 @@ esac
 # answer with nothing in it is still an answer. A port of this Mac is asked without the settings file some keep for
 # curl in their home folder (-q, which has to stand first): a setting there can send every answer into a file, or
 # follow a redirect to another service. An address is asked with that file, as the other requests of
-# check_public.sh are (it may name the proxy that leads outside); --no-include keeps its answer free of headers.
-out="$(curl ${direct:+-q} -s --no-include ${direct:+--noproxy 127.0.0.1} -m "$wait" -w '\n%{http_code}' "$url" 2>/dev/null || true)"
+# check_public.sh are (it may name the proxy that leads outside). Two settings in it are undone for an address:
+# headers in front of the answer (--no-include), and every answer saved under the name its address ends in
+# (remote-name-all: "-o -" sends this one to standard output all the same, and has to stand before the address).
+# A file that sets output, remote-name or head still makes a healthy get.ocr at an address "another service":
+# only -q leaves those out, and the proxy with them.
+out="$(curl ${direct:+-q} -s --no-include -o - ${direct:+--noproxy 127.0.0.1} -m "$wait" -w '\n%{http_code}' "$url" 2>/dev/null || true)"
 nl='
 '
 body="$out"; code=""
