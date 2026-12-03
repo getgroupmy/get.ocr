@@ -75,10 +75,10 @@ startup service (asks for your Mac password):
 
 It starts at boot before anyone logs in, runs as you, and restarts by itself if it stops. It
 listens on `127.0.0.1:8090`. Other services on the same Mac each need a port of their own: where
-another one already answers on this port, the installer says so and changes nothing (give get.ocr
-another with `OCR_PORT=8091 ./scripts/install_service.sh`). It, `update.sh` and `check_public.sh`
-take only get.ocr's own answer for "running", which they know by the `"service": "get.ocr"` in
-`/health`.
+another one already answers on this port, the installer says so and changes nothing (move the other
+one, or give get.ocr another port with `OCR_PORT=8091 ./scripts/install_service.sh`; the scripts run
+later find that port by themselves). It, `update.sh` and `check_public.sh` take only get.ocr's own
+answer for "running", which they know by the `"service": "get.ocr"` its `/health` begins with.
 
 - Restart by hand: `sudo launchctl kickstart -k system/my.getride.ocr`
 - Log: `~/get.ocr/server.log`
@@ -272,7 +272,7 @@ On the Mac mini, from `~/get.ocr`:
 | Back up the database (to `./backups`, or a folder you name) | `./scripts/backup.sh /Volumes/NAS/ocr` |
 | Replace the admin token | `./scripts/rotate_admin_token.sh` |
 | Fetch optional models (signature detection); `update.sh` runs this too | `./scripts/get_models.sh` |
-| See which service answers on a port, or at an address: get.ocr, another one, or nothing | `./scripts/who_answers.sh 8090` |
+| See which service answers on get.ocr's port: get.ocr, another one, or nothing (or name a port or an address after it) | `./scripts/who_answers.sh` |
 | Measure accuracy on your own documents | `.venv/bin/python scripts/evaluate.py eval` (see `eval/README.md`) |
 
 - **Backups** hold the encrypted database and queued files. They are useless without

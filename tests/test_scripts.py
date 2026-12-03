@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -15,31 +16,51 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 pytestmark = pytest.mark.skipif(not (shutil.which("bash") and shutil.which("curl")), reason="needs bash and curl")
 
 OURS = '{"service":"get.ocr","status":"ok","engine":"pp-ocr","ocr":true}'
-BEFORE = '{"status":"ok","engine":"pp-ocr","ocr":true,"extraction":true}'  # get.ocr before it named itself
+BEFORE = '{"status":"degraded","engine":"pp-ocr","ocr":false,"extraction":true}'  # get.ocr before it named itself
 OTHERS = (('{"service":"get.redis","status":"ok"}', 200), ('{"status":"ok"}', 200), ("<html>502 Bad Gateway</html>", 502),
-          ('{"service": "get.ekyc", "engine": "pp-ocr"}', 200))
+          ('{"service": "get.ekyc", "engine": "pp-ocr"}', 200),
+          # services that only mention get.ocr: one that lists what it needs, one that passes get.ocr's answer on
+          ('{"service":"get.sibling","status":"ok","needs":[{"service":"get.ocr","status":"down"}]}', 200),
+          ('{"uses": [\n{"service":"get.ocr","status":"ok","engine":"pp-ocr"}\n]}', 200),
+          ('{"upstream":{"status":"ok","engine":"pp-ocr","ocr":true}}', 200))
+EMPTY = (200, 204, 302, 307, 403, 404)  # an answer can be a status and nothing after it
 LOCAL = {"NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"}
+# what the public address of a healthy get.ocr answers, as far as check_public.sh asks
+PUBLIC = {"/health": (200, OURS), "/admin": (200, "<html>the console</html>"), "/admin/api/clients": (401, '{"error":"unauthorized"}'),
+          "/openapi.json": (404, ""), "/v1/ocr": (401, '{"error":"unauthorized"}')}
 
 
 @contextlib.contextmanager
-def answering(*bodies, status=200):
-    """A stand-in service on a free port of this machine: it answers every path with the next of `bodies`, and
-    with the last of them from then on. Gives the port."""
-    left = list(bodies)
+def answering(*answers, status=200, routes=None, at=0):
+    """A stand-in service on a free port of this machine, or on the port `at`. It answers every path with the next of
+    `answers`, and with the last of them from then on: a text, or None for a connection closed without a word
+    (nothing is there yet). `routes` gives a path an answer of its own, as (status, text). Gives the port."""
+    left = list(answers)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
-            data = (left.pop(0) if len(left) > 1 else left[0]).encode()
-            self.send_response(status)
+            if routes and self.path in routes:
+                code, text = routes[self.path]
+            elif left:
+                code, text = status, (left.pop(0) if len(left) > 1 else left[0])
+            else:
+                code, text = 404, ""
+            if text is None:
+                self.close_connection = True
+                return
+            data = text.encode()
+            self.send_response(code)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
+        do_POST = do_GET  # noqa: N815
+
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", at), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()  # so that it stops at once
     try:
         yield server.server_address[1]
     finally:
@@ -53,9 +74,9 @@ def closed_port() -> int:
         return s.getsockname()[1]
 
 
-def who(at, *flags) -> tuple:
+def who(at, *flags, **env) -> tuple:
     r = subprocess.run(["bash", str(SCRIPTS / "who_answers.sh"), *flags, str(at)], capture_output=True, text=True, timeout=60,
-                       env={**os.environ, **LOCAL})
+                       env={**os.environ, **LOCAL, **env})
     return r.returncode, r.stdout.strip()
 
 
@@ -65,16 +86,51 @@ def test_only_this_services_own_answer_is_taken_for_it(client):
     with answering(client.get("/health").text) as port:  # what the service itself answers
         assert who(port, "--word") == (0, "ours") and who(port) == (0, f"✓ get.ocr answers at http://127.0.0.1:{port}/health")
         assert who(f"http://127.0.0.1:{port}/", "--word") == (0, "ours")  # an address in place of a port
-    for body in (OURS, BEFORE):
+    for body in (OURS, BEFORE, BEFORE.replace("degraded", "ok")):
         with answering(body) as port:
             assert who(port, "--word") == (0, "ours"), body
     for body, status in OTHERS:
         with answering(body, status=status) as port:
             assert who(port, "--word") == (0, "other"), body
             code, said = who(port)
-            assert code == 1 and "Another service answers" in said and body in said
+            assert code == 1 and "Another service answers" in said and body.replace("\n", " ") in said
     port = closed_port()
     assert who(port, "--word") == (0, "none") and who(port)[0] == 2
+
+
+def test_an_answer_with_nothing_in_it_is_still_another_services():
+    """A redirect, or a refusal, has a status and no text. Taken for "nothing answers", it let the installer stop a
+    running get.ocr and put it on a port that was not free."""
+    for status in EMPTY:
+        with answering("", status=status) as port:
+            assert who(port, "--word") == (0, "other"), status
+            code, said = who(port)
+            assert code == 1 and "Another service answers" in said and f"HTTP {status}" in said, said
+    with answering(None) as port:  # a connection closed without a word is no answer
+        assert who(port, "--word") == (0, "none") and who(port)[0] == 2
+
+
+def test_a_port_is_asked_without_a_proxy_and_not_for_ever():
+    dead = f"http://127.0.0.1:{closed_port()}"
+    env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
+    env.update({"http_proxy": dead, "HTTP_PROXY": dead, "all_proxy": dead, "ALL_PROXY": dead})
+    with answering(OURS) as port:  # a proxy set for this Mac is not asked for a port of this Mac
+        r = subprocess.run(["bash", str(SCRIPTS / "who_answers.sh"), "--word", str(port)], capture_output=True, text=True, timeout=60, env=env)
+        assert r.stdout.strip() == "ours", r.stdout + r.stderr
+    with socket.socket() as deaf:  # a port that takes the call and never says a word
+        deaf.bind(("127.0.0.1", 0))
+        deaf.listen(5)
+        began = time.monotonic()
+        assert who(deaf.getsockname()[1], "--word", WHO_ANSWERS_TIMEOUT="1") == (0, "none")
+        assert time.monotonic() - began < 10
+
+
+def test_the_port_asked_is_a_port():
+    assert who("--port", OCR_PORT="8123") == (0, "8123")
+    for port in ("80 90", "localhost:8090", "-h", "8090/x"):
+        r = subprocess.run(["bash", str(SCRIPTS / "who_answers.sh"), "--port"], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, **LOCAL, "OCR_PORT": port})
+        assert r.returncode == 64 and r.stdout == "" and "OCR_PORT must be a port number" in r.stderr, port
 
 
 def test_every_script_parses():
@@ -82,55 +138,182 @@ def test_every_script_parses():
         assert subprocess.run(["bash", "-n", str(script)], capture_output=True).returncode == 0, script.name
 
 
+def test_the_answer_is_judged_without_a_temporary_file():
+    """The bash every Mac has writes a here-string to a temporary file before the command reads it. With the disk
+    full that fails, and the test of the answer with it: a healthy get.ocr was then called another service. Linux
+    cannot meet that state by itself, so this holds the script to what needs no file."""
+    assert "<<" not in (SCRIPTS / "who_answers.sh").read_text()
+
+
+class Mac:
+    """A stand-in Mac: a checkout with what the scripts ask for, and the commands only a Mac has (or that would
+    reach outside), each writing down how it was called. Run a script on it, with a port for OCR_PORT or without;
+    get the exit status, what it said, and what it did with the Mac's password and with git."""
+
+    def __init__(self, folder: Path):
+        self.repo, self.calls = folder / "get.ocr", folder / "calls"
+        shims, daemons = folder / "bin", folder / "LaunchDaemons"
+        shutil.copytree(SCRIPTS, self.repo / "scripts")
+        daemons.mkdir()
+        for name in ("install_service.sh", "who_answers.sh"):  # the startup job is written to a folder of the test's, and read there
+            script = self.repo / "scripts" / name
+            text = script.read_text()
+            assert text.count("/Library/LaunchDaemons") == 1, name
+            script.write_text(text.replace("/Library/LaunchDaemons", str(daemons)))
+        (self.repo / "scripts" / "get_models.sh").write_text("#!/bin/sh\necho '✓ a model is already there'\necho Done.\n")
+        (self.repo / ".venv" / "bin").mkdir(parents=True)
+        for name in ("uvicorn", "pip"):
+            (self.repo / ".venv" / "bin" / name).write_text("#!/bin/sh\n")
+            (self.repo / ".venv" / "bin" / name).chmod(0o755)
+        (self.repo / ".env").write_text("OCR_DATA_DIR=./data\n")
+        (self.repo / "server.log").write_text("the last line of the log\n")
+        shims.mkdir()
+        for name, body in {
+            "uname": "echo Darwin", "id": 'case "$1" in -u) echo 501 ;; *) echo tester ;; esac',
+            "plutil": "exit 0", "fdesetup": "exit 1", "sleep": "exit 0",
+            "git": f'echo "git $*" >> "{self.calls}"; [ "$1" = log ] && echo "abc1234 The newest commit"; exit 0',
+            # The job is never there to print, so the installer neither waits for it to go nor finds it loaded.
+            # The startup job's file is really written and removed, in the folder that stands in for the Mac's.
+            "sudo": f'echo "$*" >> "{self.calls}"; [ "$1 $2" = "launchctl print" ] && exit 1\n'
+                    f'case "${{@: -1}}" in "{daemons}"/*)\n'
+                    '  [ "$1" = install ] && cp "${@: -2:1}" "${@: -1}"\n'
+                    '  [ "$1 $2" = "rm -f" ] && rm -f "$3" ;;\n'
+                    "esac\nexit 0",
+            # what is asked of the public address goes to a stand-in on this machine
+            "curl": 'args=(); for a in "$@"; do args+=("${a/#https:\\/\\/ocr.example.test/http://127.0.0.1:${PUBLIC_PORT:-9}}"); done\n'
+                    f'exec "{shutil.which("curl")}" "${{args[@]}}"',
+        }.items():
+            (shims / name).write_text("#!/bin/bash\n" + body + "\n")
+            (shims / name).chmod(0o755)
+        self.env = {**os.environ, **LOCAL, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}"}
+        self.env.pop("OCR_PORT", None)
+
+    def run(self, script: str, *args, port=None, near=False, **env) -> tuple:
+        """`near`: called by its path from the checkout, in a shell where CDPATH is set."""
+        done = len(self.calls.read_text()) if self.calls.exists() else 0
+        env = {**self.env, **env, **({"OCR_PORT": str(port)} if port is not None else {}), **({"CDPATH": ".:/nowhere"} if near else {})}
+        r = subprocess.run(["bash", f"scripts/{script}" if near else str(self.repo / "scripts" / script), *args],
+                           capture_output=True, text=True, timeout=120, env=env, cwd=self.repo if near else None)
+        return r.returncode, r.stdout + r.stderr, (self.calls.read_text() if self.calls.exists() else "")[done:]
+
+
 @pytest.fixture
 def mac(tmp_path):
-    """A stand-in Mac for install_service.sh: a checkout with what the installer asks for, and the commands only a
-    Mac has, each writing down how it was called and changing nothing. Run it with a port; get the exit status,
-    what it said, and what it did with the Mac's password."""
-    repo, shims, calls = tmp_path / "get.ocr", tmp_path / "bin", tmp_path / "calls"
-    shutil.copytree(SCRIPTS, repo / "scripts")
-    (repo / ".venv" / "bin").mkdir(parents=True)
-    (repo / ".venv" / "bin" / "uvicorn").write_text("#!/bin/sh\n")
-    (repo / ".venv" / "bin" / "uvicorn").chmod(0o755)
-    (repo / ".env").write_text("OCR_DATA_DIR=./data\n")
-    (repo / "server.log").write_text("the last line of the log\n")
-    shims.mkdir()
-    for name, body in {"uname": "echo Darwin", "id": 'case "$1" in -u) echo 501 ;; *) echo tester ;; esac',
-                       # the job is never there to print, so the installer neither waits for it to go nor finds it loaded
-                       "sudo": f'echo "$*" >> "{calls}"; [ "$1 $2" = "launchctl print" ] && exit 1; exit 0',
-                       "plutil": "exit 0", "fdesetup": "exit 1", "sleep": "exit 0"}.items():
-        (shims / name).write_text("#!/bin/sh\n" + body + "\n")
-        (shims / name).chmod(0o755)
-
-    def install(port: int) -> tuple:
-        r = subprocess.run(["bash", str(repo / "scripts" / "install_service.sh")], capture_output=True, text=True, timeout=120,
-                           env={**os.environ, **LOCAL, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}", "OCR_PORT": str(port)})
-        return r.returncode, r.stdout + r.stderr, calls.read_text() if calls.exists() else ""
-    return install
+    return Mac(tmp_path)
 
 
 def test_the_installer_refuses_a_port_another_service_answers_on_and_changes_nothing(mac):
-    for body, status in OTHERS:
+    for body, status in OTHERS + tuple(("", status) for status in EMPTY):
         with answering(body, status=status) as port:
-            code, said, did = mac(port)
-        assert code == 1 and "Another service answers" in said and "Nothing was changed" in said and f"OCR_PORT=" in said, said
+            code, said, did = mac.run("install_service.sh", port=port)
+        assert code == 1 and "Another service answers" in said and "Nothing was changed" in said and "OCR_PORT=" in said, said
         assert did == "", did  # it never asked for the password: no service stopped, no file written
+    code, said, did = mac.run("install_service.sh", port="80 90")
+    assert code == 1 and "OCR_PORT must be a port number" in said and did == "", said
+    # the port it offers in place of the refused one is not that same port, nor another where something answers
+    try:
+        with answering(OTHERS[0][0], at=8091), answering(OTHERS[1][0], at=8092):
+            code, said, did = mac.run("install_service.sh", port=8091)
+    except OSError:  # this machine has one of the two ports in use
+        return
+    assert code == 1 and "Nothing was changed" in said and did == "", said
+    assert "OCR_PORT=8091" not in said and "OCR_PORT=8092" not in said and "OCR_PORT=809" in said, said
 
 
 def test_the_installer_waits_for_this_service_and_no_other(mac):
+    other = OTHERS[0][0]
     # a reinstall: the running service answers before and after
     with answering(OURS) as port:
-        code, said, did = mac(port)
+        code, said, did = mac.run("install_service.sh", port=port)
     assert code == 0 and "✓ Running" in said and OURS in said and "launchctl bootstrap system" in did, said
+    assert "While get.ocr was starting" not in said, said
     # an install over a version from before the service named itself, which the new one replaces
     with answering(BEFORE, OURS) as port:
-        code, said, _ = mac(port)
+        code, said, _ = mac.run("install_service.sh", port=port)
     assert code == 0 and "✓ Running" in said, said
-    # another service took the port while this one was stopped: installed, but not running, and it says which holds the port
-    with answering("", OTHERS[0][0]) as port:
-        code, said, did = mac(port)
-    assert code == 1 and "cannot take port" in said and OTHERS[0][0] in said and "✓ Running" not in said, said
-    assert "launchctl bootstrap system" in did
+    # As a Mac allows it: another program listens on every address with this port number. It does not keep get.ocr
+    # off the port, and answers there while get.ocr is starting. That is no failure, and it is told.
+    with answering(OURS, other, other, OURS) as port:
+        code, said, _ = mac.run("install_service.sh", port=port)
+    assert code == 0 and "✓ Running" in said and "While get.ocr was starting" in said and other in said, said
+    # another service has the port for good: installed, but not running, with what answers there and the end of the log
+    with answering(None, other) as port:
+        code, said, did = mac.run("install_service.sh", port=port)
+    assert code == 1 and "still not get.ocr that answers on port" in said and other in said and "✓ Running" not in said, said
+    assert "the last line of the log" in said and "launchctl bootstrap system" in did
+    # it answered once and was gone: nothing answers at the end, and no other service is blamed
+    with answering(None, other, None) as port:
+        code, said, _ = mac.run("install_service.sh", port=port)
+    assert code == 1 and "has not answered after" in said and "still not get.ocr" not in said and "✓ Running" not in said, said
     # nothing answers at all: the failure it always reported, with the end of the log
-    code, said, _ = mac(closed_port())
-    assert code == 1 and "has not answered after 60 s" in said and "the last line of the log" in said and "✓ Running" not in said, said
+    code, said, _ = mac.run("install_service.sh", port=closed_port())
+    assert code == 1 and "has not answered after" in said and "the last line of the log" in said and "✓ Running" not in said, said
+
+
+def test_the_update_waits_for_this_service_and_no_other(mac):
+    other = OTHERS[0][0]
+    with answering(OURS) as port:
+        code, said, did = mac.run("update.sh", port=port)
+    assert code == 0 and "✓ Updated to abc1234" in said and OURS in said, said
+    assert "git merge --ff-only origin/main" in did and "launchctl kickstart -k system/my.getride.ocr" in did, did
+    with answering(other, other, OURS) as port:  # another program with the same port number answers while get.ocr starts
+        code, said, _ = mac.run("update.sh", port=port)
+    assert code == 0 and "✓ Updated" in said and "While get.ocr was starting" in said and other in said, said
+    with answering(other) as port:
+        code, said, _ = mac.run("update.sh", port=port)
+    assert code == 1 and "still not get.ocr that answers on port" in said and other in said and "✓ Updated" not in said, said
+    assert "the last line of the log" in said
+    code, said, _ = mac.run("update.sh", port=closed_port())
+    assert code == 1 and "has not answered after" in said and "the last line of the log" in said and "✓ Updated" not in said, said
+    code, said, did = mac.run("update.sh", port="80 90")
+    assert code == 1 and "OCR_PORT must be a port number" in said and did == "", said  # said before anything is fetched
+
+
+def test_the_public_check_takes_only_this_services_answer(mac):
+    with answering(OURS) as port, answering(routes=PUBLIC) as outside:
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside))
+    assert code == 0 and f"✓ The service answers on this Mac (port {port})" in said and "answers from outside" in said, said
+    assert "asks for a token" in said and "The API asks for a key" in said and "Ready:" in said, said
+    with answering(routes=PUBLIC) as outside:  # the helper takes a public name as check_public.sh does, without https:// in front
+        assert mac.run("who_answers.sh", "ocr.example.test", PUBLIC_PORT=str(outside))[:2] == (0, "✓ get.ocr answers at https://ocr.example.test/health\n")
+    # the public name leads to another service, which answers 200 as well
+    with answering(OURS) as port, answering(routes={**PUBLIC, "/health": (200, OTHERS[1][0])}) as outside:
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port, PUBLIC_PORT=str(outside))
+    assert code == 1 and "answered 200, not this service" in said and "Ready:" not in said, said
+    # on this Mac's port: another service, and nothing
+    with answering(OTHERS[0][0]) as port:
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=port)
+    assert code == 1 and "Another service answers on this Mac" in said and "✓" not in said, said
+    code, said, _ = mac.run("check_public.sh", "ocr.example.test", port=closed_port())
+    assert code == 1 and "does not answer on this Mac" in said and "✓" not in said, said
+
+
+def test_a_service_installed_on_a_port_of_its_own_is_asked_there(mac):
+    """Where another service has 8090, the installer advises a port of its own for get.ocr. The scripts run later,
+    without OCR_PORT in front, ask the port in the startup job; they asked 8090 and reported the other service's
+    answer as get.ocr's failure."""
+    assert mac.run("who_answers.sh", "--port")[:2] == (0, "8090\n")  # not installed: the usual port
+    with answering(OURS) as port, answering(routes=PUBLIC) as outside:
+        code, said, _ = mac.run("install_service.sh", port=port)
+        assert code == 0 and f"on port {port}" in said, said
+        assert mac.run("who_answers.sh", "--port")[:2] == (0, f"{port}\n")
+        assert mac.run("who_answers.sh", "--port", port=8123)[:2] == (0, "8123\n")  # OCR_PORT in front still decides
+        assert mac.run("who_answers.sh")[:2] == (0, f"✓ get.ocr answers at http://127.0.0.1:{port}/health\n")
+        code, said, _ = mac.run("update.sh")
+        assert code == 0 and "✓ Updated" in said, said
+        code, said, _ = mac.run("check_public.sh", "ocr.example.test", PUBLIC_PORT=str(outside))
+        assert code == 0 and f"(port {port})" in said and "Ready:" in said, said
+        code, said, _ = mac.run("install_service.sh")  # a reinstall stays on its port
+        assert code == 0 and f"on port {port}" in said, said
+    code, said, did = mac.run("install_service.sh", "--uninstall")
+    assert code == 0 and "rm -f" in did and mac.run("who_answers.sh", "--port")[:2] == (0, "8090\n"), said
+
+
+def test_the_scripts_find_their_checkout_in_a_shell_with_cdpath(mac):
+    """With CDPATH set, cd prints the folder it went to; a script that takes its own folder from cd then holds two
+    lines for a path, and finds nothing there."""
+    with answering(OURS) as port, answering(routes=PUBLIC) as outside:
+        for script, args, good in (("install_service.sh", (), "✓ Running"), ("update.sh", (), "✓ Updated"),
+                                   ("check_public.sh", ("ocr.example.test",), "Ready:")):
+            code, said, _ = mac.run(script, *args, port=port, near=True, PUBLIC_PORT=str(outside))
+            assert code == 0 and good in said, said
