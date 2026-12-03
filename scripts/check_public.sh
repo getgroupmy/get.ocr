@@ -5,13 +5,14 @@
 set -uo pipefail
 HOST="${1:-}"; [ -n "$HOST" ] || { echo "Usage: $0 <public hostname>, for example: $0 ocr.getcdn.link"; exit 1; }
 HOST="${HOST#https://}"; HOST="${HOST%%/*}"
-PORT="${OCR_PORT:-8090}"
-WHO="$(cd "$(dirname "$0")" && pwd)/who_answers.sh"  # says which service answers: this one, another, or nothing
+WHO="$(CDPATH= cd -- "$(dirname "$0")" && pwd)/who_answers.sh"  # says which service answers: this one, another, or nothing
 ok=1
 say() { printf '%s %s\n' "$1" "$2"; }
-[ -f "$WHO" ] || { echo "No $WHO: this checkout is incomplete (see: git status)."; exit 1; }
+[ -f "$WHO" ] || { echo "No $WHO beside this script: run it from the checkout (./scripts/check_public.sh), not through a link or a copy."; exit 1; }
+PORT="$(bash "$WHO" --port)" || exit 1  # OCR_PORT, else the port it is installed on, else 8090
 
-case "$(bash "$WHO" --word "$PORT")" in
+# One try, with time for the slowest answer the service gives: its first after a pause, with the model server not answering.
+case "$(WHO_ANSWERS_TIMEOUT=10 bash "$WHO" --word "$PORT")" in
   ours) say "✓" "The service answers on this Mac (port $PORT)." ;;
   other) say "✗" "Another service answers on this Mac at port $PORT, not get.ocr. See what it says: ./scripts/who_answers.sh $PORT"; exit 1 ;;
   *) say "✗" "The service does not answer on this Mac at port $PORT. Start it first: ./scripts/install_service.sh"; exit 1 ;;
