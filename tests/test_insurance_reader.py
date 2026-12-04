@@ -292,3 +292,87 @@ def test_a_plate_followed_by_a_comma_and_words_is_read_and_an_amount_is_not():
     assert fields(("Registration No. : WXY 1234, PERODUA MYVI", 60, 240))["plate_number"] == "WXY1234"
     assert fields(("Vehicle No. : WXY 1234, PERODUA MYVI", 60, 240))["plate_number"] == "WXY1234"
     assert fields(("Registration No. :", 60, 240), ("RM 26,000.00", 700, 240)).get("plate_number") is None
+
+
+# --- the third round: what the independent check left ------------------------------------------------
+def test_short_labels_whose_values_a_photo_moved_a_line_lower_never_give_the_year_as_the_engine_size():
+    short = [("Year of Manufacture", 60, 800), ("2021", 500, 834), ("Cubic Capacity", 60, 840), ("1496", 500, 874),
+             ("Seating Capacity", 60, 880), ("5", 500, 914)]
+    for body in (short, short[:4]):
+        f = _on_schedule(*body)["fields"]
+        assert f.get("engine_capacity_cc") in (None, "1496") and f.get("year_made") in (None, "2021"), body
+    # level with their labels, all three are read; a year left empty does not take the engine size printed level with its own label
+    f = _on_schedule(*[(t, x, y - 34 if x == 500 else y) for t, x, y in short])["fields"]
+    assert (f["year_made"], f["engine_capacity_cc"], f["seating_capacity"]) == ("2021", "1496", "5")
+    assert vehicle(("Year of Manufacture", 60, 800), ("Cubic Capacity", 60, 840), ("1998", 500, 840)) == {"engine_capacity_cc": "1998"}
+
+
+def test_a_financier_label_s_own_words_are_passed_over_to_the_lender():
+    bank = "NORTHWIND BANK BERHAD"
+    for second in ("(if any)", "(jika ada)", "Name of Financier", "(Nama Syarikat)"):
+        assert vehicle(("Hire Purchase Owner", 60, 800), (second, 60, 828), (bank, 60, 860)) == {"financier_name": bank}, second
+        assert vehicle(("Hire Purchase Owner", 60, 800), (second, 330, 800), (bank, 600, 800)) == {"financier_name": bank}, second
+    assert vehicle(("Hire Purchase Owner (if any) : " + bank, 60, 800)) == {"financier_name": bank}
+    # "CO" at the head of a lender's name is the name's, not the label's "Co."
+    assert vehicle(("Hire Purchase : CO-OPBANK PERTAMA MALAYSIA BERHAD", 60, 800)) == {"financier_name": "CO-OPBANK PERTAMA MALAYSIA BERHAD"}
+
+
+def test_an_address_under_an_empty_financier_label_is_no_lender():
+    assert vehicle(("Hire Purchase Owner :", 60, 200), ("MENARA NORTHWIND BANK", 60, 240), ("JALAN AMPANG", 60, 270)) == {}
+    assert vehicle(("Hire Purchase Owner :", 60, 200), ("NORTHWIND BANK BERHAD", 60, 240)) == {"financier_name": "NORTHWIND BANK BERHAD"}
+
+
+def test_e_hailing_with_no_excess_or_a_limit_on_its_period_is_still_bought():
+    for cell in ("NIL", "NO", "Tiada"):
+        assert read(("Private Hire Car (E-Hailing)", 60, 620), (cell, 600, 620), ("150.00", 900, 620))["extra"]["e_hailing"] is True, cell
+        # with nothing paid for it, the same cell denies it
+        assert read(("Private Hire Car (E-Hailing)", 60, 620), (cell, 600, 620), ("0.00", 900, 620))["extra"]["e_hailing"] is None, cell
+    for line in ("E-Hailing cover without excess", "Private Hire Car (E-Hailing) - no excess",
+                 "E-Hailing extension, not exceeding the period of insurance"):
+        assert read((line, 60, 620), ("150.00", 900, 620))["extra"]["e_hailing"] is True, line
+    for cell in ("NOT COVERED", "Tidak", "Excluded"):  # these deny it whatever follows
+        assert read(("Private Hire Car (E-Hailing)", 60, 620), (cell, 600, 620), ("150.00", 900, 620))["extra"]["e_hailing"] is None, cell
+
+
+def test_a_number_before_an_unnumbered_label_is_a_value_not_its_item_number():
+    assert vehicle(("12. Seating Capacity : 5 Cubic Capacity : 1496", 60, 200)) == {"seating_capacity": "5", "engine_capacity_cc": "1496"}
+    assert vehicle(("12. Seating Capacity : 13. Cubic Capacity : 1496", 60, 200)) == {"engine_capacity_cc": "1496"}
+
+
+def test_the_insured_after_a_malay_label_on_one_line_and_short_cover_note_labels_are_read():
+    for label in ("Name of Insured / Nama Yang Diinsuranskan", "Insured Name / Nama Diinsuranskan"):
+        head = HEAD[:3] + [_at(label + " : AHMAD BIN ALI", 60, 140)]
+        assert fields(head=head)["insured_name"] == "AHMAD BIN ALI", label
+    assert vehicle(("C.C. : 1496", 60, 200), ("Seats : 5", 60, 240)) == {"engine_capacity_cc": "1496", "seating_capacity": "5"}
+    # "CC" or "seats" not at a line's head with a colon stays what it was
+    assert vehicle(("Cubic Capacity : 1496 CC", 60, 200), ("5 seats", 60, 240)) == {"engine_capacity_cc": "1496"}
+
+
+def test_a_lender_far_right_of_a_financier_label_with_no_colon_is_read_past_the_cells_between():
+    # the shape of real schedules: the label with its other language in brackets and no colon, the lender alone
+    # far to its right, sometimes after ": ", with a premium column's short cells and amounts between
+    bank = "NORTHWIND ISLAMIC BANK BERHAD"
+    for label in ("Hire Purchase Owner / (Pemilik Sewa Beli)", "Hire Purchase Owner / (Milik Sewa Beli)",
+                  "Hire Purchase Owner (Pemilik Sewa Beli)", "Hire Purchase Owner / Leasing"):
+        for lead in ("", ": "):
+            for between in ([], [("1,234.00", 700)], [("Basic Premium", 600), ("1,234.00", 900)], [("Loading", 600), ("0.00", 900)]):
+                body = [(label, 94, 600)] + [(t, x, 600) for t, x in between] + [(lead + bank, 1240, 600)]
+                assert vehicle(*body) == {"financier_name": bank}, body
+    # a lender is never taken past another label and its value, nor past a cell that says there is none
+    assert vehicle(("Hire Purchase Owner (Pemilik Sewa Beli)", 94, 600), ("Name of Insured : NORTHWIND TRADING", 500, 600),
+                   (bank, 1240, 600)) == {}
+    assert vehicle(("Hire Purchase Owner (Pemilik Sewa Beli)", 94, 600), ("NIL", 600, 600), (bank, 1240, 600)) == {}
+    # the label's bracketed tails that were read before still are
+    assert vehicle(("Hire Purchase Owner (Bank/Finance Company) : " + bank, 94, 600)) == {"financier_name": bank}
+    assert vehicle(("Hire Purchase Owner (if any)", 94, 600), (bank, 1240, 600)) == {"financier_name": bank}
+
+
+def test_a_denied_e_hailing_cell_stays_denied_by_an_amount_of_another_label_on_its_row():
+    for row in ([("E-Hailing :", 60, 620), ("NO", 300, 620), ("Gross Premium / Premium Kasar", 700, 620), ("589.49", 1250, 620)],
+                [("Private Hire Car (E-Hailing)", 60, 620), ("Tiada", 400, 620), ("Stamp Duty", 700, 620), ("10.00", 1250, 620)],
+                [("E-Hailing", 60, 620), ("NIL", 400, 620), ("Sum Insured (RM)", 700, 620), ("26,000.00", 1250, 620)],
+                [("E-Hailing", 60, 620), ("N/A", 400, 620), ("Sum Insured (RM)", 700, 620), ("26,000.00", 1250, 620)]):
+        assert read(*row)["extra"]["e_hailing"] is None, row
+    # an amount straight after the cell is the cover's premium, also with RM before it
+    for premium in ("150.00", "RM 150.00"):
+        assert read(("E-Hailing", 60, 620), ("NIL", 400, 620), (premium, 900, 620))["extra"]["e_hailing"] is True, premium
