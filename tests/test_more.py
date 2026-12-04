@@ -747,6 +747,162 @@ def test_a_stroke_in_a_pen_as_dark_as_the_print_is_seen_too(need_engine):
             "1 Stir-Fried Vege Sawi", "1 Quarter Roasted Chicken"][:len(struck)]
 
 
+def test_a_quantity_with_a_stroke_through_it_keeps_its_own_digit(client, api_key, need_engine, fake_model):  # noqa: F811
+    """A blue stroke through a 1 read as a 2: what the reader makes of a crossed digit is weighed against the clean
+    digits of the same slip, with the stroke left out, and the digit the reader gave stands only where it fits best."""
+    import cv2
+    import numpy as np
+
+    from app import lists
+    body = client.post("/v1/extract", files={"file": ("slip.png", synth.order_slip(struck=(0,), ticked=(2, 4)), "image/png")},
+                       data={"type": "order"}, headers=api_key).json()
+    assert body["read_by"] == "labels"
+    assert [(it["quantity"], it["struck"], it["ticked"]) for it in body["fields"]["items"]] == [
+        (1, True, False), (1, False, False), (1, False, True), (1, False, False), (2, False, True)]
+
+    # the reader itself gave the crossed 1 as a 2: it is read again against the clean ones; a 2 with no stroke, or a
+    # crossed 2 with no clean 2 on the slip to weigh it against, is left as the reader gave it
+    def at(text, x0, y0, x1, y1):
+        return {"text": text, "confidence": 0.9, "box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+
+    def first_rows(struck, quantity):
+        img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=struck, ticked=()), np.uint8), cv2.IMREAD_COLOR)
+        lines = [at("** Order List **", 54, 42, 278, 75), at("Table No: 2A", 56, 95, 242, 125), at(quantity + " Stir-Fried Vege Sawi", 58, 231, 440, 270),
+                 at("1", 60, 298, 82, 323), at("Vegetarian Fried Rice", 128, 295, 453, 328), at("1", 58, 355, 84, 385),
+                 at("Quarter Roasted Chicken", 128, 355, 506, 385), at("1", 58, 417, 84, 445), at("Siu Mai King", 123, 411, 313, 450),
+                 at("2", 58, 476, 85, 505), at("Filtered Water", 125, 472, 346, 507)]
+        out = lists.leading_quantities(img, lines)
+        return out[2]["text"], bool(out[2].get("struck")), out[9]["text"]
+    assert first_rows((0,), "2") == ("1 Stir-Fried Vege Sawi", True, "2")
+    assert first_rows((), "2") == ("2 Stir-Fried Vege Sawi", False, "2")
+    assert first_rows((4,), "1")[2] == "2"
+
+
+def test_squares_are_joined_to_their_rows_on_a_slip_read_as_it_lies(need_engine):
+    """The page is levelled before it is read where the reader can tell its slope; where it cannot, the squares of a
+    slip that leans a few degrees are joined to their rows by where each line meets the column of squares, not by
+    the middle of its box, which stands a row higher or lower at the end of a long name."""
+    import cv2
+    import numpy as np
+
+    from app import lists
+    names = [name for _, name, _ in synth.ORDER_CHECK]
+    for lean in (-6.0, -4.0, 4.0, 6.0):
+        img = cv2.cvtColor(np.asarray(synth.order_check({1: "tick", 3: "cross"}, lean=lean)), cv2.COLOR_RGB2BGR)
+        found = lists.boxes(img, engine.read(img))  # read as it lies, not levelled
+        assert [b["checked"] for b in found] == [False, True, False, True, False], lean
+        assert [b["label"] for b in found] == names, lean
+
+
+def _slip_items(client, api_key, picture: bytes) -> tuple:
+    body = client.post("/v1/extract", files={"file": ("slip.png", picture, "image/png")}, data={"type": "order"}, headers=api_key).json()
+    checks = {c["name"]: c["passed"] for c in body["checks"]}
+    return body["read_by"], checks, [(it["quantity"], it["name"], it["struck"]) for it in body["fields"]["items"]]
+
+
+NAMES = ["Stir-Fried Vege Sawi", "Vegetarian Fried Rice", "Quarter Roasted Chicken", "Siu Mai King", "Filtered Water"]
+
+
+def test_a_crossed_digit_the_clean_digits_cannot_tell_is_given_no_quantity(client, api_key, need_engine, fake_model):  # noqa: F811
+    """What a second review found: a crossed 2 among clean 1s was given as 1, and a crossed 1 among clean 2s as 2.
+    A crossed digit is told only where at least two different digits stand clean on the slip and the reader's own
+    reading of it is one of them; otherwise the item keeps its place, struck, with no quantity, and fails the check."""
+    import cv2
+    import numpy as np
+    for quantities, struck, want in (("11112", (4,), [1, 1, 1, 1, None]), ("21111", (0,), [None, 1, 1, 1, 1]),
+                                     ("12222", (0,), [None, 2, 2, 2, 2]), ("12122", (0, 2), [None, 2, None, 2, 2]),
+                                     ("12122", (0,), [1, 2, 1, 2, 2]), ("21211", (0,), [2, 1, 2, 1, 1])):
+        by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=struck, ticked=(), quantities=quantities))
+        assert by == "labels" and items == [(q, name, n in struck) for n, (q, name) in enumerate(zip(want, NAMES))], (quantities, struck, items)
+        assert checks["item_quantities"] is (None not in want), (quantities, struck)
+    # the line says it too, for a caller of /v1/ocr
+    img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=(0,), ticked=(), quantities="12222"), np.uint8), cv2.IMREAD_COLOR)
+    unsure = [ln for ln in engine.read(img) if ln.get("quantity_unsure")]
+    assert [(ln["text"].endswith("Stir-Fried Vege Sawi"), ln.get("struck")) for ln in unsure] == [(True, True)]
+
+
+def test_an_item_whose_crossed_quantity_is_lost_is_not_dropped(client, api_key, need_engine):
+    """A crossed 3 that the reader made a sign of ("ー") hid the place of the quantity, and the item above the first
+    quantity read was dropped with every check passed. The sign is the stroke; with most rows crossed and the
+    quantities unread, a name standing where the names begin above the list gives the slip up."""
+    import cv2
+    import numpy as np
+
+    from app import orders
+    by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(0,), ticked=(), quantities="31312"))
+    assert (by, items) == ("labels", [(q, name, n == 0) for n, (q, name) in enumerate(zip((3, 1, 3, 1, 2), NAMES))])
+    img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=(0, 1, 2, 3), ticked=(), quantities="12121"), np.uint8), cv2.IMREAD_COLOR)
+    assert orders.parse([{"page": 1, "lines": engine.read(img)}]) is None  # the model reads it
+
+
+def test_a_pen_line_through_a_whole_row_does_not_lose_the_item(client, api_key, need_engine):
+    """The kitchen crossing a dish off whole, quantity and name: the reader read nothing of the row, and the item was
+    gone with every check passed. The row is read again with the pen painted out; the item is given, struck, and
+    the check on its name fails, for what was under the pen is guessed."""
+    import cv2
+    import numpy as np
+
+    from app import orders
+    by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(), ticked=(), quantities="21121", whole=(1,)))
+    assert by == "labels" and items == [(q, name, n == 1) for n, (q, name) in enumerate(zip((2, 1, 1, 2, 1), NAMES))]
+    assert checks == {"item_quantities": True, "item_names": False}
+    # two rows crossed off whole, every other row: either all five items, or the slip is the model's
+    img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=(), ticked=(), quantities="21121", whole=(1, 3)), np.uint8), cv2.IMREAD_COLOR)
+    out = orders.parse([{"page": 1, "lines": engine.read(img)}])
+    assert out is None or (len(out["fields"]["items"]) == 5 and [c["name"] for c in out["checks"]] == ["item_names"])
+
+
+def test_a_slip_lines_by_hand_keep_every_item_or_give_up():
+    from app import orders
+
+    def at(text, x, y, **more):
+        return {"text": text, "confidence": 0.9, "box": [[x, y], [x + 16 * len(text), y], [x + 16 * len(text), y + 30], [x, y + 30]], **more}
+
+    def read(rows):
+        lines = [at(text, x, 40 + 50 * n, **(more[0] if more else {})) for n, row in enumerate(rows)
+                 for text, x, *more in (row if isinstance(row, list) else [(row, 60)])]
+        out = orders.parse([{"page": 1, "lines": lines}])
+        return out and out["fields"]
+
+    # "No. Meja" is the table, as "Table No" is
+    f = read(["KITCHEN ORDER", "No. Meja: 5", "Pax: 3", "2 Nasi Goreng Kampung", "1 Teh O Ais"])
+    assert (f["table"], f["guests"], len(f["items"])) == ("5", 3.0, 2)
+    # a name where the names begin above the first quantity read, or a lone quantity there: an item was lost
+    assert read(["Order List", "Table No: 4", [("Stir-Fried Vege Sawi", 130)], [("1", 62), ("Siu Mai King", 130)], [("2", 62), ("Filtered Water", 130)]]) is None
+    assert read(["Order List", "Table No: 4", [("3", 62)], [("1", 62), ("Siu Mai King", 130)], [("2", 62), ("Filtered Water", 130)]]) is None
+    # a line whose crossed quantity the picture could not tell is the item with no quantity
+    f = read(["Order List", "Table No: 4", [("Stir-Fried Vege Sawi", 130, {"struck": True, "quantity_unsure": True})], [("1", 62), ("Siu Mai King", 130)],
+              [("2", 62), ("Filtered Water", 130)]])
+    assert [(i["quantity"], i["name"]) for i in f["items"]] == [(None, "Stir-Fried Vege Sawi"), (1.0, "Siu Mai King"), (2.0, "Filtered Water")]
+    f = read(["Order List", "Table No: 4", [("2", 62, {"quantity_unsure": True}), ("Stir-Fried Vege Sawi", 130, {"quantity_unsure": True})],
+              [("1", 62), ("Siu Mai King", 130)]])
+    assert [(i["quantity"], i["name"]) for i in f["items"]] == [(None, "Stir-Fried Vege Sawi"), (1.0, "Siu Mai King")]
+
+
+def test_a_tick_that_touches_its_square_is_seen_on_a_soft_photo_and_a_slip_turned_eight_degrees_keeps_its_rows(client, api_key, need_engine):
+    import cv2
+    import numpy as np
+
+    def items(img):
+        r = client.post("/v1/extract", files={"file": ("check.png", cv2.imencode(".png", img)[1].tobytes(), "image/png")},
+                        data={"type": "order"}, headers=api_key)
+        body = r.json()
+        assert (body["read_by"], body["checks_passed"]) == ("labels", True), body["checks"]
+        return [(it["name"], it["ticked"]) for it in body["fields"]["items"]]
+
+    def picture(ticked):
+        return cv2.cvtColor(np.asarray(synth.order_check(ticked)), cv2.COLOR_RGB2BGR)
+    names = [name for _, name, _ in synth.ORDER_CHECK]
+    for sigma in (1.2, 1.5):
+        assert items(cv2.GaussianBlur(picture({2: "touch"}), (0, 0), sigma)) == [(name, n == 2) for n, name in enumerate(names)], sigma
+    # turned inside its own frame and read as it lies: the heading, the first item and its square stay on their rows
+    img = picture({0: "under", 4: "under"})
+    h, w = img.shape[:2]
+    for turn in (8, -8):
+        turned = cv2.warpAffine(img, cv2.getRotationMatrix2D((w / 2, h / 2), turn, 1.0), (w, h), borderValue=(232, 236, 236), flags=cv2.INTER_CUBIC)
+        assert items(turned) == [(name, n in (0, 4)) for n, name in enumerate(names)], turn
+
+
 def test_the_script_of_a_page_is_found_without_being_told(client, api_key, need_engine):
     from pathlib import Path
 

@@ -44,13 +44,14 @@ _STORE_WORD = r"(?:store|outlet|branch|cawangan|kedai)"
 _NUMBER_WORD = r"(?:order|check|chk|bill|kot|ticket|slip|pesanan)\s*(?:no\b\.?|number\b|#)"
 _TIME_WORD = r"(?:order\s*)?(?:time|masa)"
 _DATE_WORD = r"(?:order\s*)?(?:date|tarikh)"
+# the table's number may also be named before the word for it: "No. Meja: 5"
 _LABELS = tuple((key, re.compile(pattern, re.I)) for key, pattern in (
-    ("table", _TABLE_WORD + r"\b" + _NO), ("guests", _GUEST_WORD + r"\b" + _NO), ("staff", _STAFF_WORD + r"\b" + _SIGN),
+    ("table", r"(?:no\b\.?\s*)?" + _TABLE_WORD + r"\b" + _NO), ("guests", _GUEST_WORD + r"\b" + _NO), ("staff", _STAFF_WORD + r"\b" + _SIGN),
     ("store", _STORE_WORD + r"\b" + _SIGN), ("order_number", _NUMBER_WORD + r"\s*[:#]?\s*"),
     ("time", _TIME_WORD + r"\b\s*[:#]?\s*"), ("date", _DATE_WORD + r"\b\s*[:#]?\s*")))
 # where a second label begins inside a piece ("Table: 12   Pax: 4" read as one line): a label with its sign, or
 # one of the table or the guests with its number
-_INNER = re.compile(r"\s+(?=(?:" + _TABLE_WORD + "|" + _GUEST_WORD + r")\b\s*(?:no\b\.?\s*)?(?:[:#]|\d)|(?:" + _STAFF_WORD + "|" + _STORE_WORD
+_INNER = re.compile(r"\s+(?=(?:(?:no\b\.?\s*)?" + _TABLE_WORD + "|" + _GUEST_WORD + r")\b\s*(?:no\b\.?\s*)?(?:[:#]|\d)|(?:" + _STAFF_WORD + "|" + _STORE_WORD
                     + "|" + _TIME_WORD + "|" + _DATE_WORD + r")\b\s*[:#]|" + _NUMBER_WORD + ")", re.I)
 _BARE_LABEL = re.compile(r"[A-Za-z .]{2,20}\s*[:#]")  # a label read apart from its value: "By :"
 _GUESTS_AFTER = re.compile(r"(\d{1,3})\s*(?:pax|guests?|covers?|orang|tetamu)\W*$", re.I)  # "4 PAX"
@@ -100,15 +101,46 @@ def _letters_high(line: dict, text: str) -> float:
     return max(min(y1 - y0, 1.9 * (x1 - x0) / max(len(text), 1)), 1.0)
 
 
+def _slope(lines: list) -> float:
+    """How the lines of a page slope (down per across), as the reader's boxes of four corners show it: a photo read
+    as it lies, not levelled. Taken from the long lines, whose slope their boxes tell best; 0 where none does."""
+    slopes = []
+    for ln in lines:
+        box = ln["box"]
+        if len(box) != 4:
+            continue
+        (x0, y0), (x1, y1), (x2, y2), (x3, y3) = box
+        across = (x1 - x0) + (x2 - x3)
+        if across > 6 * _thick(ln):
+            slopes.append(((y1 - y0) + (y2 - y3)) / across)
+    return float(min(max(sorted(slopes)[len(slopes) // 2], -0.27), 0.27)) if slopes else 0.0
+
+
+def _thick(ln: dict) -> float:
+    """How high a line is across its own slope: the left and the right side of its box, not the height of the
+    upright box round it, which a long line that slopes makes several rows high."""
+    box = ln["box"]
+    if len(box) != 4:
+        return _span(ln)[3] - _span(ln)[1]
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = box
+    return max((((x3 - x0) ** 2 + (y3 - y0) ** 2) ** 0.5 + ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5) / 2, 1.0)
+
+
 def _rows(lines: list) -> list:
-    """The lines of a page in rows, top to bottom, each row left to right."""
+    """The lines of a page in rows, top to bottom, each row left to right. On a page that slopes a row is taken
+    along the slope: where each line would stand at the page's left edge."""
+    slope = _slope(lines)
+
+    def level(ln: dict) -> float:
+        xs, ys = [p[0] for p in ln["box"]], [p[1] for p in ln["box"]]
+        return sum(ys) / len(ys) - slope * sum(xs) / len(xs)
     rows: list = []
-    for ln in sorted(lines, key=lambda ln: (_span(ln)[1] + _span(ln)[3]) / 2):
-        _, y0, _, y1 = _span(ln)
-        if rows and abs((y0 + y1) / 2 - rows[-1][0]) < 0.5 * max(y1 - y0, rows[-1][1]):
+    for ln in sorted(lines, key=level):
+        at, high = level(ln), _thick(ln)
+        if rows and abs(at - rows[-1][0]) < 0.5 * max(high, rows[-1][1]):
             rows[-1][2].append(ln)
         else:
-            rows.append(((y0 + y1) / 2, y1 - y0, [ln]))
+            rows.append((at, high, [ln]))
     return [sorted(row, key=lambda ln: _span(ln)[0]) for _, _, row in rows]
 
 
@@ -236,6 +268,8 @@ def _read(page: dict) -> Optional[dict]:
     headed = labelled = listing = ended = starred = False
     remarks: set = set()  # how this slip prints what was asked of an item: marked ("<...>", "- ...") or plain
     count = None
+    passed: list = []  # (where it begins, how high, "name" or "quantity") of each line above the list that was not taken
+    penned: list = []  # the items (counted from 1) whose row was read from under a pen line drawn through all of it
     for row in _rows([ln for ln in page["lines"] if not in_a_square(ln)]):
         row = [(ln, said(ln)) for ln in row]
         row = [(ln, text) for ln, text in row if text]
@@ -263,21 +297,31 @@ def _read(page: dict) -> Optional[dict]:
         joined = _ITEM.match(texts[0]) if not first else None
         left, high = _span(row[0][0])[0], max(_letters_high(ln, text) for ln, text in row)
         name = " ".join(texts[1:] if first else [joined.group(2)] + texts[1:]) if first or joined else ""
+        # a pen stroke hides this row's quantity and the slip's clean digits do not tell it: the item, with none
+        unsure = any(ln.get("quantity_unsure") for ln, _ in row)
+        bare_name = unsure and not name and (name_at is None or abs(left - name_at) <= 0.8 * high)
+        name = whole.strip() if bare_name else name
         if (headed or labelled) and name and re.search(r"[^\W\d_]", name) and not foot and not _GUESTS_AFTER.match(bare):
             if len(texts) > (2 if first else 1) and re.fullmatch(r"\d{1,4}", texts[-1]):
                 return None  # a number at the row's end: the quantity stands there, or the rows are numbered
             if joined and len(texts) == 1 and items and items[-1]["notes"] is None and _is_short_name(items[-1]["name"], bare):
                 items[-1]["short_name"] = ((items[-1]["short_name"] or "") + " " + bare).strip()  # "51 STEAMED RICE", its dot unread
                 continue
-            if column is None or abs(left - column) <= 0.8 * high:
+            if bare_name or column is None or abs(left - column) <= 0.8 * high:
                 if ended or len(name.split()) > 8 or (name.rstrip().endswith((".", "?", "!")) and len(name.split()) > 3):
                     return None  # an item after the list's end, or a sentence: this is no list this reader follows
-                column, tall = left, high
-                at = _span(row[1][0])[0] if first else left + (len(joined.group(1)) + 1) * (_span(row[0][0])[2] - left) / max(len(texts[0]), 1)
+                if bare_name:
+                    at, tall = left, tall or high
+                else:
+                    column, tall = left, high
+                    at = _span(row[1][0])[0] if first else left + (len(joined.group(1)) + 1) * (_span(row[0][0])[2] - left) / max(len(texts[0]), 1)
                 name_at = at if name_at is None else max(name_at, at)
                 starred = starred or name.startswith("*")
-                items.append({"quantity": float((first or joined).group(1)), "name": name.lstrip("* ").strip(), "short_name": None, "notes": None})
+                items.append({"quantity": None if unsure else float((first or joined).group(1)), "name": name.lstrip("* ").strip(),
+                              "short_name": None, "notes": None})
                 places.append([list(_span(ln)) for ln, _ in row])
+                if any(ln.get("under_pen") for ln, _ in row):
+                    penned.append(len(items))
                 listing = True
                 continue
         if listing:
@@ -299,12 +343,12 @@ def _read(page: dict) -> Optional[dict]:
             start = whole.lstrip()
             asked = start.startswith(("<", "(", "[", "-", "+", ">")) or (start.startswith("*") and not starred)
             if len(texts) > 1 or any(tuple(_span(ln)) in marked_rows for ln, _ in row) \
-                    or not (column - 0.8 * tall <= left <= name_at + 2.5 * tall):
+                    or not ((name_at if column is None else column) - 0.8 * tall <= left <= name_at + 2.5 * tall):
                 return None  # no remark: a row of pieces, a row with a tick square at its end, a line that stands elsewhere
             if not asked and item["notes"] is None and _is_short_name(item["name"], words):
                 item["short_name"] = ((item["short_name"] or "") + " " + words).strip()
             elif asked or (not start.startswith("*") and not re.search(r"[\d:]", words) and len(words.split()) <= 8
-                           and (starred or abs(left - column) <= 0.4 * tall or left > name_at + 0.6 * tall)):
+                           and (starred or (column is not None and abs(left - column) <= 0.4 * tall) or left > name_at + 0.6 * tall)):
                 item["notes"] = ((item["notes"] or "") + " " + words).strip()
                 remarks.add("marked" if asked else "plain")
             else:
@@ -322,15 +366,27 @@ def _read(page: dict) -> Optional[dict]:
             labelled = True
         elif labelled and not items and len(texts) > 1 and re.fullmatch(r"\d{1,3}", texts[-1]):
             return None  # "NASI LEMAK AYAM     2": a list with its quantities at the right
+        elif (headed or labelled) and not items and not ended:
+            # words that are no label, between the labels and the list, and a quantity with no name beside it: kept to
+            # be weighed once the place of the names and of the quantities is known
+            passed.extend((_span(ln)[0], high, "name") for ln, text in row if re.search(r"[^\W\d_]{2}", text))
+            if len(texts) == 1 and _QUANTITY.match(texts[0]):
+                passed.append((left, high, "quantity"))
+    if any(abs(at - (name_at if kind == "name" else column)) <= 0.8 * high for at, high, kind in passed
+           if (name_at if kind == "name" else column) is not None):
+        return None  # above the first item, a line where the names begin (an item whose quantity was not read) or a lone quantity
     numbered = len(items) > 2 and all(i["quantity"] == n for n, i in enumerate(items, 1)) and all(
         re.search(r"\s\d{1,4}(?:\s+[A-Za-z]{1,6})?$", i["name"]) for i in items)  # 1, 2, 3 in front and the quantity after each name
-    counts = (len(items), sum(i["quantity"] for i in items))
+    counts = (len(items), sum(i["quantity"] or 0 for i in items))
     if f["title"] is None or not items or len(remarks) > 1 or numbered or (count is not None and count not in counts):
         return None
     for key in f:
         f[key] = f[key] if f[key] is not None else above.get(key, loose.get(key))
     f["items"] = items
-    return {"fields": f, "checks": [], "extra": {}, "page": page.get("page", 1), "list_key": "items", "rows": places}
+    # a row crossed off whole: its item is given, struck, but its name was read with the pen painted out of it
+    checks = [{"name": "item_names", "passed": False, "detail": f"item(s) {penned} were read from under a pen line drawn through "
+               "the whole row: a letter of the name may be wrong"}] if penned else []
+    return {"fields": f, "checks": checks, "extra": {}, "page": page.get("page", 1), "list_key": "items", "rows": places}
 
 
 def _labels(texts: list, f: dict, service: bool = True, numbers: bool = True) -> bool:

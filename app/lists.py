@@ -104,7 +104,7 @@ def _alike(cell: np.ndarray, hidden: np.ndarray, pattern: np.ndarray) -> float:
     for dy in range(cell.shape[0] - th + 1):
         for dx in range(cell.shape[1] - tw + 1):
             seen = ~hidden[dy:dy + th, dx:dx + tw]
-            if seen.mean() < 0.5:
+            if seen.mean() < 0.4:  # a stroke across a narrow 1 hides near half the place: what is left still tells
                 continue
             a = cell[dy:dy + th, dx:dx + tw][seen].astype(np.float32)
             b = pattern[seen].astype(np.float32)
@@ -115,11 +115,71 @@ def _alike(cell: np.ndarray, hidden: np.ndarray, pattern: np.ndarray) -> float:
     return best
 
 
-def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
+def _under_a_pen(eng, img: np.ndarray, gray: np.ndarray, lines: list[dict], rows_at: list, h: float, col: tuple,  # noqa: ANN001
+                 like: tuple) -> list[dict]:
+    """The rows of a list the reader gave nothing of because a coloured pen line runs through all of them (the
+    kitchen crossing a whole dish off, quantity and name): where the rows of the quantity column leave a row's room
+    with nothing read in it, and a long coloured stroke and print stand there, the pen is painted out and the row
+    read again; only the rest of the row, right of the quantity column (`col`, its left and right): the quantity
+    under the pen is told as any crossed one is. Returns the lines read there, each with "under_pen": what was
+    under the pen is guessed, and a letter or two of the name may be wrong."""
+    import cv2
+
+    from . import engine
+    H, W = gray.shape
+    rows_at = sorted(rows_at)
+    if len(rows_at) < 2:
+        return []
+    steps = [b - a for a, b in zip(rows_at, rows_at[1:]) if b - a > 0.8 * h]
+    if not steps:
+        return []
+    room = max(min(steps), 1.5 * h)  # a row's room: at most the nearest two rows' distance (a crossed row may lie between any two)
+    mids = [(_span(ln["box"])[1] + _span(ln["box"])[3]) / 2 for ln in lines]
+    # the stretches between the rows of the column, and one row's room above and below them, with nothing read there
+    stretches = [(rows_at[0] - room - 0.6 * h, rows_at[0] - 0.6 * h), (rows_at[-1] + 0.6 * h, rows_at[-1] + room + 0.6 * h)]
+    stretches += [(a + 0.6 * h, b - 0.6 * h) for a, b in zip(rows_at, rows_at[1:]) if b - a > 1.6 * h]
+    places = []
+    for lo, hi in stretches:
+        y0, y1, x0 = max(int(lo), 0), min(int(hi), H), max(int(col[0] - h), 0)
+        if y1 - y0 < 4:
+            continue
+        printed, pen = _ink(img, gray, (x0, y0, W, y1), like)
+        count, parts, stats, _ = cv2.connectedComponentsWithStats(pen.astype(np.uint8), connectivity=8)
+        for k in range(1, count):
+            if stats[k][2] >= 4 * h and stats[k][3] <= 1.2 * h:  # a long pen line across the row, not a tick or a scrawl
+                y = y0 + float(np.nonzero(parts == k)[0].mean())
+                near = printed[max(int(y - y0 - 0.6 * h), 0):int(y - y0 + 0.6 * h)]
+                if near.sum() >= 0.5 * h * h and not any(abs(m - y) < 0.5 * h for m in mids) and not any(abs(p - y) < h for p in places):
+                    places.append(y)  # with print under it, and nothing read there
+    out = []
+    for y in places:
+        ry0, ry1, x0, x1 = max(int(y - 1.1 * h), 0), min(int(y + 1.1 * h), H), min(int(col[1] + 0.3 * h), W - 1), W
+        crop = np.ascontiguousarray(img[ry0:ry1, x0:x1])
+        # painted out as narrowly as the pen is found: a wider patch takes the middle of the letters with it
+        crop = cv2.inpaint(crop, _ink(img, gray, (x0, ry0, x1, ry1), like)[1].astype(np.uint8), 3, cv2.INPAINT_NS)
+        try:
+            with engine._run_lock:
+                got = eng(crop, use_det=True, use_cls=False, use_rec=True, text_score=0.5)
+        except Exception:  # noqa: BLE001 - the reader could not take the crop
+            log.debug("the row under a pen line could not be read", exc_info=True)
+            continue
+        if got is None or got.txts is None:
+            continue
+        for box, text, score in zip(got.boxes, got.txts, got.scores):
+            corners = [[round(float(bx) + x0, 1), round(float(by) + ry0, 1)] for bx, by in box]
+            if float(score) >= 0.5 and len(text.strip()) >= 2 and abs((_span(corners)[1] + _span(corners)[3]) / 2 - y) < 0.8 * h \
+                    and not any(abs((_span(corners)[1] + _span(corners)[3]) / 2 - m) < 0.5 * h for m in mids):
+                out.append({"text": text.strip(), "confidence": round(float(score), 4), "box": corners, "under_pen": True})
+        log.debug("under a pen line at %d: %s", y, [ln["text"] for ln in out])
+    return out
+
+
+def leading_quantities(img: np.ndarray, lines: list[dict], under_pens: bool = True) -> list[dict]:
     """Put back the quantity that stands alone in front of an item ("1  Siu Mai King") where the
     reader gave only the name, and mark a line "struck" when a coloured pen stroke crosses its
     quantity. Nothing changes unless a quantity column shows: a digit in front of a line under the
-    quantity another line was read with, or under the digit in front of another line."""
+    quantity another line was read with, or under the digit in front of another line. `under_pens`: a row
+    of the list the reader gave nothing of because a pen line runs through all of it is read again."""
     import cv2
 
     from . import engine
@@ -141,6 +201,10 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
     def text_of(i: int) -> tuple:  # where the line's own print is, for its colour
         return spans[i][0], mids[i] - 0.5 * heights[i], spans[i][2], mids[i] + 0.5 * heights[i]
 
+    # a pen stroke the reader read as a sign of a letter or two ("ー", "/"): it holds no place where a quantity would stand
+    scraps = {i for i, ln in enumerate(lines) if len(ln["text"].strip()) <= 2 and not re.search(r"[A-Za-z0-9]", ln["text"])}
+    scraps_at: dict = {}  # line number -> the scraps standing where its quantity is
+
     # 1. a digit standing clear in front of a line
     found: dict = {}  # line number -> (digit, score, left, right)
     for i, (x0, y0, x1, y1) in enumerate(spans):
@@ -151,7 +215,7 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
         wy0, wy1 = int(max(mid - 0.6 * h, 0)), int(min(mid + 0.6 * h, H))
         if wx1 - wx0 < 0.5 * h:
             continue
-        if any(j != i and sx1 > wx0 + 0.3 * h and sx0 < wx1 and abs(mids[j] - mid) < 0.5 * h
+        if any(j != i and j not in scraps and sx1 > wx0 + 0.3 * h and sx0 < wx1 and abs(mids[j] - mid) < 0.5 * h
                for j, (sx0, _, sx1, _) in enumerate(spans)):
             continue  # something was read there already
         # the paper may end inside the window: stop where the table or the board behind it begins
@@ -185,11 +249,13 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
     # a quantity column: the digits of at least two lines under each other, or under the quantity
     # that another line was read with ("2 Filtered Water")
     anchors = {}  # line number -> (digit, left, right) of a one-digit quantity the reader got itself
+    told = {}     # line number -> the line whose text holds that quantity: its own, or a piece read apart
     for i, ln in enumerate(lines):
         m = _STARTS_WITH_QUANTITY.match(ln["text"])
         if m and heights[i] >= 8:
             wide = (spans[i][2] - spans[i][0]) / max(len(ln["text"]), 1)
             anchors[i] = (m.group(1), spans[i][0], spans[i][0] + wide * len(m.group(1)) + 0.25 * wide)
+            told[i] = i
     for j, ln in enumerate(lines):  # a quantity read as a piece of its own: it belongs to the line at its right
         if _QUANTITY.match(ln["text"].strip()):
             beside = [i for i in range(len(lines)) if i != j and bare(i) and spans[i][0] >= spans[j][2] - 2
@@ -197,6 +263,7 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
             if beside:
                 i = min(beside, key=lambda k: spans[k][0])
                 anchors[i] = (ln["text"].strip(), spans[j][0], spans[j][2])
+                told[i] = j
 
     def centre(i: int) -> float:
         return (found[i][2] + found[i][3]) / 2
@@ -205,18 +272,39 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
             or any(abs((a[1] + a[2]) / 2 - centre(i)) < COLUMN * heights[i] for a in anchors.values())}
     found = {i: f for i, f in found.items() if i in keep}
     struck: set = set()
+    again: dict = {}  # line number -> (digit, how well it fits) of a quantity the reader got through a pen stroke, read again
+    crossed: dict = {}  # line number -> (the place of its quantity, where the pen is there) of a quantity under a stroke
+    unsure: set = set()  # lines whose quantity a stroke hides and the clean digits of the slip do not tell
     if found or len(anchors) >= 2:
         # 2. the column is known now: look at its place in front of every other line. A digit with a
         # pen stroke over it is compared with the digits seen cleanly on this slip.
         lefts = [f[2] for f in found.values()] + [a[1] for a in anchors.values()]
         rights = [f[3] for f in found.values()] + [a[2] for a in anchors.values()]
         col0, col1 = float(np.median(lefts)), float(np.median(rights))
-        patterns = []  # (digit, picture of it)
+        patterns = []  # (digit, picture of it, the line it stands in front of)
         for i, (digit, _, left, right) in found.items():
-            patterns.append((digit, gray[int(mids[i] - 0.5 * heights[i]):int(mids[i] + 0.5 * heights[i]), int(left) - 2:int(right) + 2]))
+            patterns.append((digit, gray[int(mids[i] - 0.5 * heights[i]):int(mids[i] + 0.5 * heights[i]), int(left) - 2:int(right) + 2], i))
         for i, (digit, left, right) in anchors.items():
             if len(digit) == 1:
-                patterns.append((digit, gray[int(mids[i] - 0.5 * heights[i]):int(mids[i] + 0.5 * heights[i]), int(left):int(right)]))
+                patterns.append((digit, gray[int(mids[i] - 0.5 * heights[i]):int(mids[i] + 0.5 * heights[i]), int(left):int(right)], i))
+
+        def best_fit(i: int, box: tuple, pen_of) -> Optional[tuple]:  # noqa: ANN001
+            """(digit, how well) of the clean digit of this slip the place fits best, judged on what the pen leaves
+            seen, and only where it fits clearly better than any other digit; None otherwise. A digit that a pen
+            crosses itself is no pattern: what the reader made of it is what is in doubt."""
+            # a little room above and below: the line's box need not sit where its quantity does, and a digit that
+            # fits only half in view fits a wrong digit as well as its own
+            grow = int(0.25 * heights[i])
+            cx0, cy0, cx1, cy1 = box[0], max(box[1] - grow, 0), box[2], min(box[3] + grow, H)
+            hidden = cv2.dilate(pen_of((cx0, cy0, cx1, cy1)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            fits = sorted(((_alike(gray[cy0:cy1, cx0:cx1], hidden, pat), digit) for digit, pat, at in patterns
+                           if at != i and at not in struck and pat.size and pat.shape[0] <= cy1 - cy0 and pat.shape[1] <= cx1 - cx0), reverse=True)
+            log.debug("at the quantity column of %r: %s", lines[i]["text"][:20], [(d, round(f, 2)) for f, d in fits])
+            others = [f for f, d in fits if d != fits[0][1]]
+            if fits and fits[0][0] >= ALIKE and (not others or fits[1][1] == fits[0][1] or fits[0][0] - max(others) >= 0.04):
+                return fits[0][1], round(fits[0][0], 4)
+            return None
+
         # only beside the list: within a few rows of a line whose quantity is known, working outwards
         known = [mids[i] for i in list(found) + list(anchors)]
         order = sorted(range(len(lines)), key=lambda i: mids[i])
@@ -239,7 +327,8 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
             far = (max(cx0 - reach2, 0), max(cy0 - reach2, 0), min(cx1 + reach2, W), min(cy1 + reach2, H))
             line = _slanted_line(gray, far, h)
 
-            def pen_in(box: tuple) -> np.ndarray:  # coloured ink, or a long slanted line of any colour
+            # coloured ink, or a long slanted line of any colour; kept for later, so it holds this row's own
+            def pen_in(box: tuple, line: np.ndarray = line, far: tuple = far, i: int = i) -> np.ndarray:
                 part = line[box[1] - far[1]:box[3] - far[1], box[0] - far[0]:box[2] - far[0]]
                 coloured = _ink(img, gray, box, text_of(i))[1]
                 return coloured | part if part.shape == coloured.shape else coloured
@@ -247,8 +336,13 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
             if pen_in(core).sum() >= 0.03 * h * h and (_is_stroke(_ink(img, gray, wide, text_of(i))[1], h) or dark_pen):
                 struck.add(i)
             if i in anchors:
+                if i in struck and len(anchors[i][0]) == 1:
+                    crossed[i] = ((cx0, cy0, cx1, cy1), pen_in)  # read through the stroke: told below, once every stroke is known
                 continue
-            if any(j != i and sx1 > col0 and sx0 < col1 and abs(mids[j] - mid) < 0.6 * h
+            over = [j for j in scraps if spans[j][2] > col0 and spans[j][0] < col1 and abs(mids[j] - mid) < 0.6 * h]
+            if over:
+                scraps_at[i] = over  # the stroke itself read as a sign: no text that holds the place
+            if any(j != i and j not in scraps and sx1 > col0 and sx0 < col1 and abs(mids[j] - mid) < 0.6 * h
                    for j, (sx0, _, sx1, _) in enumerate(spans)):
                 if not any(j != i and sx1 > col0 and sx0 < col1 and abs(mids[j] - mid) < 0.6 * h and _QUANTITY.match(lines[j]["text"])
                            for j, (sx0, _, sx1, _) in enumerate(spans)):
@@ -260,24 +354,58 @@ def leading_quantities(img: np.ndarray, lines: list[dict]) -> list[dict]:
                 continue  # nothing stands there
             if i not in struck and not _is_stroke(pen, 0.6 * h):
                 continue  # no pen over it: a digit standing clear was read in step 1, or it is not a digit
-            hidden = cv2.dilate(pen.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-            fits = sorted(((_alike(gray[cy0:cy1, cx0:cx1], hidden, pat), digit) for digit, pat in patterns
-                           if pat.size and pat.shape[0] <= cy1 - cy0 and pat.shape[1] <= cx1 - cx0), reverse=True)
-            log.debug("at the quantity column of %r: %s", lines[i]["text"][:20], [(d, round(f, 2)) for f, d in fits])
-            if fits and fits[0][0] >= ALIKE and (len(fits) == 1 or fits[0][1] == fits[1][1] or fits[0][0] - max(
-                    f for f, d in fits if d != fits[0][1]) >= 0.04 if any(d != fits[0][1] for f, d in fits) else True):
-                found[i] = (fits[0][1], round(fits[0][0], 4), col0, col1)
+            if i in struck:
+                crossed[i] = ((cx0, cy0, cx1, cy1), pen_in)
+                known.append(mid)  # a crossed quantity in the column: the list goes on here
+                continue
+            fit = best_fit(i, (cx0, cy0, cx1, cy1), pen_in)
+            if fit:
+                found[i] = (fit[0], fit[1], col0, col1)
                 known.append(mid)
+        # A digit under a stroke, whether the reader gave it or not, is told only by the digits printed clean on the
+        # same slip, and only where they leave no doubt: at least two different digits stand clean (with one, a
+        # crossed 2 among 1s fits the 1 nearly as well as a crossed 1 does), the digit the reader gave through the
+        # stroke is one of them, and one fits clearly best. Otherwise the quantity is not told: the line says so.
+        for i, (box, pen_of) in crossed.items():
+            clean = {d for d, _, at in patterns if at != i and at not in struck}
+            given = anchors[i][0] if i in anchors else None
+            fit = best_fit(i, box, pen_of) if len(clean) >= 2 and (given is None or given in clean) else None
+            if fit is None:
+                unsure.add(i)
+            elif given is None:
+                found[i] = (fit[0], fit[1], col0, col1)
+            elif fit[0] != given:
+                again[i] = fit
+        if under_pens:
+            rows_at = [mids[i] for i in set(found) | set(anchors) | set(crossed)]
+            h = float(np.median([heights[i] for i in set(found) | set(anchors) | set(crossed)]))
+            widest = max(set(found) | set(anchors), key=lambda i: spans[i][2] - spans[i][0])  # its print's colour is the list's
+            more = _under_a_pen(eng, img, gray, lines, rows_at, h, (col0, col1), text_of(widest))
+            if more:  # read once more with them, for their quantities and strokes
+                return leading_quantities(img, lines + more, under_pens=False)
+    gone = {j for i, over in scraps_at.items() if i in found or i in struck or i in unsure for j in over}
     out = []
     for i, ln in enumerate(lines):
+        if i in gone:
+            out.append(None)  # the stroke read as a sign: its row has its quantity or its stroke now
+            continue
         if i in found:
             digit, score, left, _ = found[i]
             ln = {**ln, "text": digit + " " + ln["text"], "confidence": round(min(ln["confidence"], score), 4),
                   "box": [[float(left), ln["box"][0][1]], ln["box"][1], ln["box"][2], [float(left), ln["box"][3][1]]]}
-        if i in struck and (i in found or i in anchors):  # a stroke through a quantity, not colour beside a heading
+        if i in struck and (i in found or i in anchors or i in unsure):  # a stroke through a quantity, not colour beside a heading
             ln = {**ln, "struck": True}
+        if i in unsure:
+            ln = {**ln, "quantity_unsure": True}
         out.append(ln)
-    return out
+    for i in unsure:  # a quantity read as a piece of its own says so too
+        if told.get(i, i) != i:
+            out[told[i]] = {**out[told[i]], "struck": True, "quantity_unsure": True}
+    for i, (digit, score) in again.items():  # the quantity read again goes where the reader had put it
+        j = told[i]
+        text = digit + out[j]["text"].lstrip()[len(anchors[i][0]):] if j == i else digit
+        out[j] = {**out[j], "text": text, "confidence": round(min(out[j]["confidence"], score), 4)}
+    return [ln for ln in out if ln is not None]
 
 
 def brackets(img: np.ndarray, lines: list[dict]) -> list[dict]:
@@ -338,6 +466,18 @@ def brackets(img: np.ndarray, lines: list[dict]) -> list[dict]:
     return out
 
 
+def _middle_at(box: list, x: float) -> float:
+    """How high the middle of a line stands at `x`, along the line as the reader's box of four corners slopes
+    (top left, top right, bottom right, bottom left); the middle of its height where the box does not say."""
+    if len(box) != 4:
+        return (_span(box)[1] + _span(box)[3]) / 2
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = box
+    lx, ly, rx, ry = (x0 + x3) / 2, (y0 + y3) / 2, (x1 + x2) / 2, (y1 + y2) / 2
+    if rx - lx < 1:
+        return (_span(box)[1] + _span(box)[3]) / 2
+    return ly + (ry - ly) * (x - lx) / (rx - lx)
+
+
 def boxes(img: np.ndarray, lines: list[dict]) -> list[dict]:
     """The small squares printed at the end of the rows of a list for a hand to tick, top to bottom, and whether
     something is drawn in each; each with the place of the line it stands beside ("row"). A square is found by
@@ -371,11 +511,17 @@ def boxes(img: np.ndarray, lines: list[dict]) -> list[dict]:
     if not found:
         return []
     spans = [(_span(ln["box"]), ln["text"]) for ln in lines if len(ln["text"].strip()) > 2]
+    # How high each line stands where the column of squares is. On a picture read as it lies, not levelled, a line
+    # slopes: a long name's middle stands a row away from where it meets its square at a slant of four degrees.
+    level = {(_span(ln["box"]), ln["text"]): _middle_at(ln["box"], middle) for ln in lines if len(ln["text"].strip()) > 2}
+
+    def y_of(row: tuple) -> float:
+        return level.get(row, (row[0][1] + row[0][3]) / 2)
     # the squares end their rows or begin them: the print stands at one side of the column
     at_left = [(sp, text) for sp, text in spans if sp[2] < middle - 0.5 * wide]
     at_right = [(sp, text) for sp, text in spans if sp[0] > middle + 0.5 * wide]
     tops, feet = min(place(b)[1] for b in found) - high, max(place(b)[3] for b in found) + high
-    rows = max(at_left, at_right, key=lambda side: sum(1 for sp, _ in side if tops <= (sp[1] + sp[3]) / 2 <= feet))
+    rows = max(at_left, at_right, key=lambda side: sum(1 for r in side if tops <= y_of(r) <= feet))
     if len(found) == 1:  # one square is no column: it counts where nothing but its row stands beside it
         x0, y0, x1, y1 = place(found[0])
         beside = [sp for sp, _ in spans if abs((sp[1] + sp[3]) / 2 - (y0 + y1) / 2) < 0.8 * high]
@@ -387,13 +533,33 @@ def boxes(img: np.ndarray, lines: list[dict]) -> list[dict]:
     ys = np.array([(place(b)[1] + place(b)[3]) / 2 for b in found])
     xs = np.array([(place(b)[0] + place(b)[2]) / 2 for b in found])
     drift = np.polyfit(ys, xs, 1) if len(found) >= 3 and float(np.ptp(ys)) > 3 * high else np.array([0.0, float(np.median(xs))])
-    offsets = [min(((sp[1] + sp[3]) / 2 - y for sp, _ in rows), key=abs, default=0.0) for y in ys]
+    offsets = [min((y_of(r) - y for r in rows), key=abs, default=0.0) for y in ys]
     offset = float(np.median(offsets)) if offsets else 0.0
     ink = inked > 0
 
     def row_of(at: float) -> Optional[tuple]:  # the row a square stands beside: the nearest by height, not by reach
-        near = min(rows, key=lambda r: abs((r[0][1] + r[0][3]) / 2 - at - offset), default=None)
-        return near if near is not None and abs((near[0][1] + near[0][3]) / 2 - at - offset) < 0.8 * high else None
+        near = min(rows, key=lambda r: abs(y_of(r) - at - offset), default=None)
+        return near if near is not None and abs(y_of(near) - at - offset) < 0.8 * high else None
+
+    def touched(x0: float, y0: float, x1: float, y1: float, like: tuple) -> bool:
+        """Whether a stroke in a pen of another colour than the print touches the square's outline from outside and
+        runs on from it as a tick does. On a soft photo such a stroke and the outline no longer make one piece of
+        ink, and the ink round a square is no help either: the colour still tells."""
+        r = int(0.8 * min(wide, high))
+        bx0, by0, bx1, by1 = max(int(x0) - r, 0), max(int(y0) - r, 0), min(int(x1) + r + 1, W), min(int(y1) + r + 1, H)
+        pen = _ink(img, gray, (bx0, by0, bx1, by1), tuple(int(v) for v in like))[1]
+        if not pen.any():
+            return False
+        count, parts, _, _ = cv2.connectedComponentsWithStats(pen.astype(np.uint8), connectivity=8)
+        for k in range(1, count):
+            ys, xs = np.nonzero(parts == k)
+            xs, ys = xs + bx0, ys + by0
+            out_x = np.maximum(np.maximum(x0 - xs, xs - x1), 0)  # how far each pixel stands outside the square
+            out_y = np.maximum(np.maximum(y0 - ys, ys - y1), 0)
+            outside = np.maximum(out_x, out_y)
+            if outside.min() <= 4 and outside.max() >= 0.3 * min(wide, high) and len(xs) >= 0.15 * min(wide, high) ** 2:
+                return True  # it reaches the outline (or comes inside) and runs on out from it
+        return False
 
     out = []
     for b in found:
@@ -404,13 +570,13 @@ def boxes(img: np.ndarray, lines: list[dict]) -> list[dict]:
         ix0, iy0, ix1, iy1 = b["ink"]
         print_side = rows is at_left  # the row's own print may run into its square: ink reaching that way says nothing
         reach = max(0 if print_side else x0 - ix0, ix1 - x1 if print_side else 0, y0 - iy0, iy1 - y1)
-        pen = 0.3 * min(wide, high) <= reach - 4 <= 2.5 * max(wide, high)
+        pen = 0.3 * min(wide, high) <= reach - 4 <= 2.5 * max(wide, high) or (row is not None and touched(x0, y0, x1, y1, row[0]))
         out.append({"box": b["box"], "checked": bool(b["checked"] or pen), "fill": b["fill"], "label": row[1] if row else None,
                     "row": list(row[0]) if row else None, "kind": "box"})
     w2, h2 = int(round(wide / 2)), int(round(high / 2))
     words = [sp for sp, _ in spans]
     for sp, text in rows:
-        mid = (sp[1] + sp[3]) / 2 - offset  # where this row's square would sit
+        mid = y_of((sp, text)) - offset  # where this row's square would sit
         if any(abs((place(b)[1] + place(b)[3]) / 2 - mid) < 0.8 * high for b in out) or not (tops - 8 * high <= mid <= feet + 8 * high):
             continue  # this row's square is found already, or the row stands far from the list
         cx = float(np.polyval(drift, mid))
@@ -433,7 +599,8 @@ def boxes(img: np.ndarray, lines: list[dict]) -> list[dict]:
         inside = ink[y0 + pad:y1 - pad, x0 + pad:x1 - pad]
         filled = float(inside.mean()) if inside.size else 0.0
         beyond = float(about.sum()) - float(ink[max(y0 - 4, 0):y1 + 5, max(x0 - 4, 0):x1 + 5].sum())  # ink outside the square and its outline
-        out.append({"box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "checked": filled > 0.06 or beyond > 0.12 * wide * high,
+        out.append({"box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                    "checked": filled > 0.06 or beyond > 0.12 * wide * high or touched(x0, y0, x1, y1, sp),
                     "fill": round(filled, 3), "label": text, "row": list(sp), "kind": "box"})
     return sorted(out, key=lambda b: b["box"][0][1])
 
