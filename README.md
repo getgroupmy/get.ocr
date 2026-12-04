@@ -340,6 +340,15 @@ server, and that server calls this with the key.
 `examples/client.py` is a small Python client (read, extract, analyse, queue, wait, list the kinds,
 check a webhook's signature) to copy into a backend.
 
+### Flutter: photograph a paper in the app
+
+`sdk/flutter/get_ocr` is a Flutter package (iOS and Android) for an app that collects papers:
+a camera screen with a frame shaped for the paper, live checks for sharpness, light, glare and a
+steady hand, and the photo taken by itself once they pass; then a client that posts it to the
+app's **own** server, which adds the key, calls `/v1/analyse` and returns the answer unchanged,
+and `verdict()` to say what to do with it. The app never holds a key. Its README has the
+Supabase Edge Function that does the forwarding.
+
 Call the API **from your backend**, never from a mobile or web app: the key must stay server-side.
 
 ```bash
