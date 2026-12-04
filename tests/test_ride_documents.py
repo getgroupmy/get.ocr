@@ -297,6 +297,10 @@ def test_a_small_number_the_model_gives_has_a_place_only_where_the_page_says_wha
         assert "seating_capacity" in extract.ground({"seating_capacity": 5}, None, typed_page(NOTE + [line]))[1], line
     for line in ("5", "Seats as per 05/01/2024", "Seat 5A", "Seat no. 1.5", "RM5"):
         assert extract.ground({"seating_capacity": 5}, None, typed_page(NOTE[:4] + [line])) == ([], {}), line  # the address holds one
+    # an amount that happens to lie among the years is an amount, with its decimals or without
+    for line in ("Total RM 2,000.00", "Jumlah 2000.00", "Total RM 2,000", "Sum Insured 2000"):
+        assert "sum_insured" in extract.ground({"sum_insured": 2000.0}, None, typed_page([line]))[1], line
+    assert extract.ground({"sum_insured": 2000.0}, None, typed_page(["Period 01/01/2000 to 31/12/2000"])) == ([], {})
     # a value a reader of the form took from its place is where the page first holds it, as before
     assert set(extract.ground(dict(GIVEN, ncd_percent=None), None, [page(cells(NOTE))], placed=True)[1]) >= {"seating_capacity", "year_made"}
 

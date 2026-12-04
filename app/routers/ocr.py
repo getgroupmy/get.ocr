@@ -406,18 +406,21 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
     `type` and `label` name the document (null: no name), `layout` and `layout_label` its version where
     the page shows one, and `named_by` says how the name is known, strongest first: `form` (the page is
     that form by the kind's own test: its heading standing as a heading over what the form prints),
-    `heading` (the title the page carries), `words` (no page says what it is, and the text uses that
-    kind's words: nothing else was checked). `page` is the page that named it. Without a name, `reason`
-    is `no_text` (nothing could be read: ask for a better picture) or `not_recognised`. `also` lists
-    what else the first three pages are, for a file that holds more than one paper.
+    `heading` (the title the page carries as a title), `words` (no page says what it is in a title: the
+    text uses that kind's words, or the page is known by what it prints, such as its own number;
+    nothing else was checked). `page` is the page that named it. Without a name, `reason` is `no_text`
+    (nothing could be read: ask for a better picture) or `not_recognised`. `also` lists what else the
+    first three pages are, for a file that holds more than one paper.
 
     **`expect`** says which kinds the document should be. `matches_expected` is then `true` (it is one
     of them: the first of the first three pages that says so names the document, so the paper may come
-    behind a cover page), `false` (it says it is another kind: `type` names which), or `null` (it does
-    not say what it is, so it cannot be told; without `expect`, always). A name by `words` can show
-    that a document is what you expect and is never taken as proof that it is not. What a reader can
-    make of a page it is told to read is no evidence either way: a kind whose `identified_by` in
-    GET /v1/types is empty can never be confirmed.
+    behind a cover page), `false` (its first page says, by its form or its heading, that it is another
+    paper, and that leaves none of the expected kinds open: `type` names which), or `null` (it does not
+    say what it is, or what it says does not settle it; without `expect`, always). A name by `words`
+    can show that a document is what you expect and is never taken as proof that it is not, and words
+    never name a kind that is found by its form. What a reader can make of a page it is told to read
+    is no evidence either way: a kind whose `identified_by` in GET /v1/types is empty can never be
+    confirmed.
 
     **`extract`** (asked for with `want`, and by default) is always an object. `status` is `done`
     (`read_as`, `read_by`, `fields`, `checks`, `checks_passed`, `evidence`, `sources` and the rest, as
@@ -425,8 +428,9 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
     the same request may work later). The fields are not read from a document that says it is another
     kind than expected (`skipped`, reason `not_expected`). With nothing expected the file is read as
     POST /v1/extract reads one with type=auto; with one kind expected, as that kind; with several, as
-    the one it was found to be, else the one whose reader can read it or whose words it uses, else it
-    is `skipped` with reason `cannot_tell_which`. A document whose `matches_expected` is `null` is thus
+    the one it was found to be, else the only one whose reader can read it, else the one whose words it
+    uses most, else it is `skipped` with reason `cannot_tell_which` (the choice never hangs on the order
+    the kinds were sent in). A document whose `matches_expected` is `null` is thus
     read on your word: `read_as` says as what, and only `identify` says what it is. A part that cannot
     be had (no text, the model not running or too slow) never fails the call: the answer is in within
     about 80 seconds, with `identify` whole and the part marked `failed`.

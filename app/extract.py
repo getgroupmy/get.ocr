@@ -378,8 +378,12 @@ def _number_forms(v: float) -> list[str]:
     return forms
 
 
+def _flat(text: str) -> str:
+    return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)  # 1,250.80 -> 1250.80
+
+
 def _number_in(v: float, text: str) -> bool:
-    flat = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)  # 1,250.80 -> 1250.80
+    flat = _flat(text)
     return any(re.search(rf"(?<![\d.]){re.escape(form)}(?!\d)", flat) for form in _number_forms(v))
 
 
@@ -411,12 +415,15 @@ def _shown(key: str, value, text: str) -> bool:  # noqa: ANN001
         return False
     if isinstance(value, str) or isinstance(value, bool) or not float(value).is_integer():
         return True
+    flat = _flat(text)
+    if re.search(rf"(?<![\d.]){abs(value):.2f}(?!\d)", flat):  # printed as an amount: 2,000.00 is no year
+        return True
     if 1900 <= abs(value) <= 2100:
-        return _alone(value, text)
-    if abs(value) >= 100 or re.search(rf"(?<![\d.,]){abs(value):.2f}(?!\d)", text):
+        return _alone(value, flat)
+    if abs(value) >= 100:
         return True
     names = [rf"\b{re.escape(word[:4])}" for word in key.split("_") if len(word) >= 3] + [_SAID_AS.get(key, r"(?!)")]
-    return _alone(value, text) and bool(re.search("|".join(names), text, re.I))
+    return _alone(value, flat) and bool(re.search("|".join(names), text, re.I))
 
 
 def ground(fields: dict, list_key: Optional[str], pages: list[dict], check_rows: bool = True,

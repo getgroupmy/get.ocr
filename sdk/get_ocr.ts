@@ -160,15 +160,17 @@ export interface Identified {
   layout: string | null;
   layout_label: string | null;
   /** How the name is known, strongest first: "form" (the page shows that form's layout: this says nothing about the
-   *  paper being genuine), "heading" (its title), "words" (the text uses that kind's words; nothing else was checked). */
+   *  paper being genuine), "heading" (its title), "words" (the text uses that kind's words, or the page is known by
+   *  what it prints, such as its own number; nothing else was checked). */
   named_by: "form" | "heading" | "words" | null;
   /** The page that named the document. */
   page: number | null;
   /** Without a name: "no_text" (nothing could be read: ask for a better picture) or "not_recognised". */
   reason: "no_text" | "not_recognised" | null;
   expected: string[] | null;
-  /** true: it is one of the kinds expected. false: it says it is another kind (`type`). null: it does not say what
-   *  it is, or nothing was expected. Take null as "not confirmed", never as "wrong". */
+  /** true: it is one of the kinds expected. false: its first page says, by its form or its heading, that it is
+   *  another paper (`type`), and that leaves none of the expected kinds open. null: it does not say what it is, what
+   *  it says does not settle it, or nothing was expected. Take null as "not confirmed", never as "wrong". */
   matches_expected: boolean | null;
   /** What else the first three pages are, for a file that holds more than one paper. */
   also: { page: number; type: string; label: string }[];

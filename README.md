@@ -726,16 +726,17 @@ e-hailing permit (EVP), not the driver's card.** The driver's card (Kad Pemandu)
 | Road tax (the disc, or MyJPJ's e-LKM) | `road_tax` | its form | position |
 | Motor insurance schedule, cover note or e-cover | `motor_insurance` | its form | position, else the model |
 | E-hailing vehicle permit (EVP) | `driver_permit` | its form | position |
-| Driver's card (Kad Pemandu, APAD or LPKP) | `driver_card` | its words | the model |
+| Driver's card (Kad Pemandu, APAD or LPKP) | `driver_card` | its name on a line, with its words | the model |
 | Puspakom report or windscreen slip | `vehicle_inspection` | its form | position |
 | SSM certificate, or a company profile | `ssm_certificate`, `company_profile` | their words | the model |
 | Letter from the vehicle's owner allowing the driver to use it | `authorisation_letter` | its words | the model |
 | Bank statement, or a bank's letter confirming an account | `bank_statement`, `bank_letter` | its heading; its words | a table and the model; the model |
-| Course certificate, medical report, good-conduct certificate | `certificate` | its words | the model |
+| Course certificate, medical report, good-conduct certificate | `certificate` | its name on a line, with its words | the model |
 
 A slot that takes either of two papers names both: `expect=ssm_certificate,company_profile`. A kind
 found by its form is confirmed or refused on the page's own layout; one found by its words can be
-confirmed and is never refused on them (`matches_expected` is `true` or `null`). Identity papers
+confirmed and is never refused on them (it is refused only where the first page is another paper
+by its form or heading). Identity papers
 (MyKad, MyPR, MyKAS, a passport) go to get.ekyc, which verifies the person; `mykad` here only reads
 what the card prints.
 
@@ -906,6 +907,15 @@ the model made it up or changed it) or `unverified` (a date or code that is rewr
 and so not looked up). It is built from the lookups and checks, not from the model's opinion of
 itself.
 
+A small whole number proves little by being on the page: a seat count of 5 the model gave is not
+backed by the 5 in an address, nor a year by every date of that year. So a whole number under 100
+that the model gave is given a place (`sources`) only where it is printed as an amount ("10.00")
+or stands alone on a line that names its field ("Seating Capacity : 5", "Tempat Duduk 5"), and a
+year only where it stands alone, outside a date. Elsewhere it is reported as `unverified`, with
+no place. A value a form's reader took from its place on the page is not affected. Two things a
+model is known to borrow are left out altogether: a financier that is the schedule's own insurer
+or policyholder, and seats on today's ownership certificate, which prints none.
+
 **Where the file came from.** `file` gives the producer, creator and dates the file itself carries,
 and `edited_with` when they name an editing program (Photoshop, an online PDF editor, …). This is a
 hint to look closer, not proof either way: a clean file can be forged and an honest one can pass
@@ -1010,7 +1020,7 @@ you how far to trust it:
 | `checks_passed` | `true` only when every check that could run passed. Treat `false` or `null` as "a person should look" |
 | `not_found_in_text` | Values the model gave that are not printed in the text, so it invented or altered them. Dates are not looked up, because they are rewritten to `YYYY-MM-DD` |
 | `sources` | For each top-level value, the page and the box of the line it was found on |
-| `model_calls` | 1 per invoice, plus 1 re-reading when a check fails (kept only if fewer checks fail). 1 for a statement read as a table; one per page plus re-readings when the model read it |
+| `model_calls` | 1 per invoice, plus 1 re-reading when a check fails (kept only if fewer checks fail; a re-reading that fails or has no time left leaves the first answer, with its failed check, as the answer). 1 for a statement read as a table; one per page plus re-readings when the model read it |
 | `read_by` | `table` (a statement or a table, by position), `labels` (a form read by where its values stand: no model was asked) or `model` |
 | `balance_columns_swapped` | Statement lines where debit and credit were exchanged because only that fits the printed balance |
 | `truncated` | `true` when the text was longer than the model can take and the end was left out |
@@ -1055,7 +1065,9 @@ curl -s -X POST $BASE/v1/analyse -H "X-API-Key: $KEY" -F file=@grant.jpg -F expe
 ```
 
 (The paper is made up, and `fields`, `evidence` and `sources` are shortened.) `POST /v1/analyze` is
-the same call. It takes a form or JSON with the file in base64, as the other calls do.
+the same call. It takes a form or JSON with the file in base64, as the other calls do. In JSON a
+number is taken as the text it would be in a form (`"pages": 2`); an option sent as an object, or
+a list where one value is meant, is refused (422 `bad_request`).
 
 | Field | Meaning |
 |---|---|
@@ -1071,9 +1083,17 @@ refused here (422 `bad_request`) with what to send instead.
 
 | `matches_expected` | It means | What to do |
 |---|---|---|
-| `true` | The document says it is one of the kinds expected | Take `extract.fields` |
-| `false` | The document says it is another kind: `identify.type` and `identify.label` name it | Tell the user which paper this is and ask for the right one. Its fields were not read (`extract.status` is `skipped`, reason `not_expected`) and no model was asked, so the answer is quick |
-| `null` | The document does not say what it is, or nothing was expected | Not confirmed, which is not the same as wrong. With `identify.reason` `no_text` nothing could be read: ask for a better picture. Otherwise the fields were still read as the kind you expected (`extract.read_as`): have a person look, or ask again |
+| `true` | One of the first three pages is one of the kinds expected, by its form or its heading; or the text uses that kind's words | Take `extract.fields` |
+| `false` | The first page says, by its form or its heading, that it is another paper, and that leaves none of the expected kinds open: `identify.type` and `identify.label` name it | Tell the user which paper this is and ask for the right one. Its fields were not read (`extract.status` is `skipped`, reason `not_expected`) and no model was asked, so the answer is quick |
+| `null` | The document does not say what it is, what it says does not settle it, or nothing was expected | Not confirmed, which is not the same as wrong. With `identify.reason` `no_text` nothing could be read: ask for a better picture. Otherwise the fields were still read as the kind you expected (`extract.read_as`): have a person look, or ask again |
+
+`false` is kept for what a page says of itself in so many words. A form's own layout always
+settles it. A heading settles it unless the expected kind can carry that heading: a shop's till
+receipt is headed "TAX INVOICE" as often as not, the receipt for a road tax is the paper JPJ gives
+for one, a card's statement is headed as a bank's is, and a page that uses two of the expected
+kind's own words under another heading is left open. All of those answer `null`. Only the first
+page that has text can say a document is something else: a copy of an identity card behind a
+certificate does not make the file a wrong upload.
 
 **How a document is named.** `identify` is worked out from the pages alone, before any field is
 read and without the model: it is the same whatever else you ask for, and the same with the model
@@ -1083,20 +1103,35 @@ running or not. `named_by` says how the name is known, strongest first:
   what the form prints (the forms read by position: a MyKad, the licences, the road tax, the
   vehicle certificate, the permit, the inspection papers, a motor insurance schedule). This says
   that the page shows that form's layout. It does not say that the paper is genuine;
-- `heading`: the title the page carries (an invoice, a receipt, a payslip, a bank statement ...);
-- `words`: no page says what it is, and the text uses that kind's words (three of them at least).
-  Nothing else was checked. A name by words can show that a document is what you expect, and is
-  never taken as proof that it is not: a paper that uses another kind's words answers `null`.
+- `heading`: the title the page carries as a title (an invoice, a receipt, a payslip, a bank
+  statement ...);
+- `words`: no page says what it is in a title, and the text uses that kind's words (three of them
+  at least), or the page is known by what it prints: a sales paper by its own number ("Invoice
+  No: INV-17"), a bank's statement by its marks (a statement period, an opening and a closing
+  balance). Nothing else was checked. A name by words can show that a document is what you
+  expect, and is never taken as proof that it is not: a paper that uses another kind's words
+  answers `null`.
+
+Words never name a kind that is found by its form. That holds for a file that carries its text
+without places too (a Word file, a typed PDF): a licence typed out is not confirmed as the card
+(`null`), and is read all the same on your word. A few kinds whose other words are those of
+their subject are named only where their own name stands as a line of the page: `driver_card`
+("Kad Pemandu") and `certificate` ("Sijil Kehadiran", "Certificate of Attendance", "Laporan
+Pemeriksaan Kesihatan", "Sijil Kelakuan Baik" and the like). A notice to e-hailing drivers, a
+sick note and a letter about a course use their words and are neither.
 
 The first of the first three pages that names an expected kind names the file, so the paper may
 come behind a cover page (`page` says which page it was, and `also` lists what the other pages
-are). `layout` and `layout_label` say which version of the kind it is, where the page shows one.
-What a reader makes of a page it was told to read is never evidence of what the page is.
+are), and the fields are read from that page. `layout` and `layout_label` say which version of
+the kind it is, where the page shows one. What a reader makes of a page it was told to read is
+never evidence of what the page is.
 
-`GET /v1/types` gives for every kind `identified_by`: the ways it can be found (`form`, `heading`,
-`words`). **A kind whose `identified_by` is empty can never be confirmed:** `matches_expected` is
-`null` or `false` for it, never `true`. That is `card_statement`, `ewallet_statement`,
-`supplier_statement`, `contract` and `business_card` today.
+`GET /v1/types` gives for every kind `identified_by`: the ways it can be found. It is `["form"]`
+for the nine kinds read by position, `["heading", "words"]` for the sales papers and
+`bank_statement`, `["heading"]` for `payslip` and `order`, `["words"]` for the rest of the
+catalogue, and empty for five. **A kind whose `identified_by` is empty can never be confirmed:**
+`matches_expected` is `null` or `false` for it, never `true`. That is `card_statement`,
+`ewallet_statement`, `supplier_statement`, `contract` and `business_card` today.
 
 **The fields.** `extract` is always an object when the fields were asked for, and its `status` says
 what became of them:
@@ -1108,8 +1143,10 @@ what became of them:
 | `failed` | `error`, `message`, `retryable` | Nothing to read (`no_text`), or the model was down, busy or too slow. `retryable` true: the same request may work later |
 
 With nothing expected the file is read as `/v1/extract` reads one with `type=auto`. With one kind
-expected it is read as that kind. With several it is read as the one it was found to be, else as
-the one whose reader can read it or whose words it uses, else it is `skipped`. A part that cannot
+expected it is read as that kind. With several it is read as the one it was found to be; else as
+the only one of them whose reader can read it; else as the one whose words it uses most (three at
+least, and more than any other's); else it is `skipped` with `cannot_tell_which`. The choice never
+hangs on the order the kinds were sent in. A part that cannot
 be had never fails the call: the answer comes within about 80 seconds (`OCR_ANALYSE_SECONDS`) with
 `identify` whole and the part marked `failed`. A form read by position needs no model and is
 answered in the time of its reading.

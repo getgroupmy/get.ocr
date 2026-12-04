@@ -59,8 +59,8 @@ class GetOcr:
 
     def analyse(self, file: str, expect: Optional[list] = None, want: Optional[list] = None, **options) -> dict:
         """What a document is, whether it is one of the kinds expected, and its fields, in one call.
-        `identify.matches_expected` is True, False (it says it is another kind: its fields are not
-        read) or None (it does not say what it is: not confirmed, and read on your word). `extract`
+        `identify.matches_expected` is True, False (its first page says it is another paper: its fields
+        are not read) or None (it does not settle what it is: not confirmed, and read on your word). `extract`
         has a `status`: done, skipped or failed (with `retryable`). want: identify, read, extract."""
         return self._send("/v1/analyse", file, {"expect": expect or None, "want": want or None, **options})
 
