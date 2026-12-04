@@ -106,8 +106,8 @@ EVP_LABELS = [("holder_name", r"nama\s*pemilik\s*kenderaan"), ("plate_number", r
               ("issue_date", r"tarikh\s*mula\s*(?:kuat\s*kuasa\s*)?permit"),
               ("expiry_date", r"tarikh\s*sah\s*laku\s*permit(?:\s*sehingga)?"),
               ("id_number", r"nombor\s*mykad\s*/\s*identiti")]
-_SEATS = re.compile(r"0?([1-9]\d?)(?:\s*[(\[][^()\[\]\d]*[)\]]?|\s+(?:orang|penumpang|tempat\s*duduk|seats?|termasuk)\b\D*)?[\s.]*", re.I)
-_IDENTITY = re.compile(r"(?:(?:I/?C|K/?P|MYKAD|NO\.?)\s*:?\s*)?(\d{6})\s?[- ]?\s?(\d{2})\s?[- ]?\s?(\d{4})(?:\s*\([^()]*\)|\s*/\s*[A-Z ]+)?[\s.]*", re.I)
+_SEATS = re.compile(r"0?([1-9]\d?)(?:\s*[(\[][^()\[\]\d]*[)\]]?(?:\s+(?:orang|penumpang))?|\s+(?:orang|penumpang|tempat\s*duduk|seats?|termasuk)\b\D*)?[\s.]*", re.I)
+_IDENTITY = re.compile(r"(?:(?:NO\.?\s*)?(?:I/?C|K/?P|MYKAD)\s*:?\s*|NO\.?\s*:?\s*)?(\d{6})\s?[- ]?\s?(\d{2})\s?[- ]?\s?(\d{4})(?:\s*\([^()]*\)|\s*/\s*[A-Z ]+)?[\s.]*", re.I)
 _NOTE = re.compile(r"\s*\([^()]*\)\s*$")  # a note in brackets at the end of a value: "WXY 1234 (BAHARU)"
 
 
@@ -136,18 +136,22 @@ EVP_SHAPES = {"seating_capacity": _seats, "id_number": _identity, "plate_number"
 # for Sabah and Sarawak. Only a line that wholly is the name says it: a sentence that mentions the agency does not.
 _ISSUERS = (r"agensi\s*pengangkutan\s*awam\s*darat|land\s*public\s*transport\s*agency",
             r"lembaga\s*pelesenan\s*kenderaan\s*perdagangan\s*sabah", r"lembaga\s*pelesenan\s*kenderaan\s*perdagangan\s*sarawak")
-_ISSUER_LINE = re.compile(r"\W*(" + "|".join("(%s)" % name for name in _ISSUERS) + r")(?:\s*\(\s*APAD\s*\))?(?:\s+MALAYSIA)?\W*", re.I)
-_COMPANY = re.compile(r"\b(?:SDN\.?\s*BHD|BERHAD|BHD|ENTERPRISE|PLT|TRADING|RESOURCES|SERVICES|HOLDINGS)\b", re.I)
+_ISSUER_NAMES = ("AGENSI PENGANGKUTAN AWAM DARAT", "LEMBAGA PELESENAN KENDERAAN PERDAGANGAN SABAH",
+                 "LEMBAGA PELESENAN KENDERAAN PERDAGANGAN SARAWAK")
+_ISSUER_LINE = re.compile(r"\W*(" + "|".join("(%s)" % name for name in _ISSUERS) + r")(?:[\s,\-]*\(\s*APAD\s*\)|[\s,\-]*APAD\b|[\s,]+MALAYSIA){0,2}\W*", re.I)
+_COMPANY = re.compile(r"\b(?:SDN\.?\s*BH[DO0]|BERHAD|BHD|ENTERPRISE|PLT|TRADING|RESOURCES|SERVICES|HOLDINGS)\b", re.I)
 
 
 def _issuer(lines: list[dict]) -> Optional[str]:
-    """Who issued the permit, in the page's own words: the one listed name that stands as a line of
+    """Who issued the permit, in its one spelling (Malay or English as printed): the one listed name that stands as a line of
     its own. Two different ones (a board's permit that also prints the agency's name) say nothing."""
     found: dict = {}
     for ln in sorted(lines, key=lambda ln: _box(ln)[1]):
         m = _ISSUER_LINE.fullmatch(" ".join(ln["text"].split()))
         if m:
-            found.setdefault(next(n for n in range(len(_ISSUERS)) if m.group(n + 2)), m.group(1))
+            n = next(n for n in range(len(_ISSUERS)) if m.group(n + 2))
+            # the name in its one spelling: a header printed in small letters or with a space lost is the same issuer
+            found.setdefault(n, "LAND PUBLIC TRANSPORT AGENCY" if re.match(r"land", m.group(1), re.I) else _ISSUER_NAMES[n])
     return next(iter(found.values())) if len(found) == 1 else None
 
 
@@ -183,7 +187,7 @@ def evp(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
         ordered = sorted(lines, key=lambda ln: _box(ln)[1])
         for n, ln in enumerate(ordered):
             if re.search(r"pemegang\s*lesen\s*perniagaan\s*pengantaraan", ln["text"], re.I) and n + 1 < len(ordered):
-                m = re.match(r"(.+?)\s*(?:\(([\dA-Z\-]{6,14})\))?\s*$", " ".join(ordered[n + 1]["text"].split()))
+                m = re.match(r"(.+?)\s*(?:\(([\dA-Z\-]{6,14})\))?[\s.,;]*$", " ".join(ordered[n + 1]["text"].split()))
                 if m and (m.group(2) or _COMPANY.search(m.group(1))) and not re.search(r"nama\s*pemilik|permit\s*ini", m.group(1), re.I):
                     f["operator_name"], f["operator_registration"] = m.group(1).strip(), m.group(2)
                 break
@@ -232,6 +236,17 @@ _SLIP_NAME = (re.compile(r"\bPERAKUAN\b"), re.compile(r"\bPEMERIKSAAN\b"))
 _VALIDITY = re.compile(r"SAH\s*SEHINGGA|VALID\s*UNTIL", re.I)
 
 
+def _puspakom_mark(text: str) -> bool:
+    """A line that is a mark of Puspakom's own: the centre's code or the report's number where the line begins with
+    it, or Puspakom's name on a short line as a centre prints it ("PUSPAKOM SHAH ALAM", "J01 PUSPAKOM JOHOR BAHRU",
+    "PUSAT PEMERIKSAAN PUSPAKOM SHAH ALAM"). A sentence that mentions Puspakom ("Kenderaan lebih 15 tahun perlu
+    laporan PUSPAKOM") or a workshop's check before it ("Pemeriksaan pra-PUSPAKOM") is no mark."""
+    if re.match(r"\W*(?:kod\s*pusat|no\.?\s*keputusan)", text, re.I):
+        return True
+    return bool(re.search(r"\bpuspa", text, re.I) and not re.search(r"\bpr[ae]\W*puspa", text, re.I)
+                and len(text.split()) <= 6 and not re.search(r"\b(?:laporan|perlu|sila|rujuk|bawa|untuk|yang|oleh|di|ke|dari)\b", text, re.I))
+
+
 def _headed(lines: list[dict]) -> list:
     """The lines that are the report's heading: its three words, whole or nearly, or "Laporan Pemeriksaan" alone, as
     one form prints it with its number in brackets after it ("LAPORAN PEMERIKSAAN (VR1.PIN2/2019)"). The number
@@ -241,7 +256,7 @@ def _headed(lines: list[dict]) -> list:
     vehicle's labels too, so they stand for the heading only on a page that bears a mark of Puspakom's own: its
     name, the centre's code or the report's number."""
     bare = [(ln, _FORM_NUMBER.sub(" ", ln["text"]).strip()) for ln in lines]
-    puspakom = any(re.search(r"puspa|kod\s*pusat|no\.?\s*keputusan", ln["text"], re.I) for ln in lines)
+    puspakom = any(_puspakom_mark(ln["text"]) for ln in lines)
     return [ln for ln, text in bare if headings.is_title(text, _REPORT_TITLE) or (puspakom and headings.key(text) == "laporanpemeriksaan")]
 
 
@@ -268,6 +283,17 @@ def _is_the_report(lines: list[dict], whole: str) -> bool:
     return bool(REPORT.search(whole)) and _has_the_reports_labels(lines)
 
 
+def _marked_report(lines: list[dict]) -> bool:
+    """The report with its heading not read: a line that begins with Puspakom's mark (its name, the centre's code,
+    the report's number) and four of the report's labels, two of them a vehicle's own. The slip prints hardly a
+    label; an insurer's page is left alone."""
+    texts = [ln["text"] for ln in lines]
+    if _OTHER.search(" ".join(texts)) or not any(_puspakom_mark(t) for t in texts):
+        return False
+    found = {name for name, label in _REPORT_LABEL if any(label.search(t) for t in texts)}
+    return len(found) >= 4 and len(found & _VEHICLE_LABELS) >= 2
+
+
 def _slip_marks(lines: list[dict]) -> int:
     """How many of the slip's own marks a page bears, counted only where it shows a vehicle's seventeen-character
     chassis number; 0 for a page no slip would be (too many lines, an insurer's words)."""
@@ -292,6 +318,8 @@ def _paper(lines: list[dict]) -> Optional[str]:
     validity line is among those marks."""
     whole = " ".join(ln["text"] for ln in lines)
     if _is_the_report(lines, whole):
+        return "inspection_report"
+    if _marked_report(lines):
         return "inspection_report"
     if _slip_marks(lines) >= 2:
         upper = "\n".join(" ".join(ln["text"].upper().split()) for ln in lines)
@@ -357,7 +385,7 @@ def _mileage(text: str, place: tuple, places: dict, width: float) -> Optional[st
 
 _VERDICT = r"TIDAK\s+LULUS|LULUS|GAGAL|PASS(?:ED)?|FAIL(?:ED)?"
 _WHOLLY_VERDICT = re.compile(r"\W*(" + _VERDICT + r")\W*", re.I)
-_VERDICT_LABEL = re.compile(r"^\W*(?:keputu[s5]an(?:\s*pemeriksaan)?|status\s*pemeriksaan)\b(?:\s*/\s*(?:inspection\s*)?result\b)?(.*)$", re.I)
+_VERDICT_LABEL = re.compile(r"^\W*(?:keputu[s5]an(?:\s*pemeriksaan)?|status\s*pemeriksaan|(?:inspection\s*)?result(?=\s*:))\b(?:\s*/\s*(?:inspection\s*)?result\b)?(.*)$", re.I)
 
 
 def _verdict(lines: list[dict], width: float) -> Optional[str]:
@@ -375,12 +403,16 @@ def _verdict(lines: list[dict], width: float) -> Optional[str]:
         m = _WHOLLY_VERDICT.fullmatch(text)
         if m:
             return " ".join(m.group(1).upper().split())
-        pair = re.fullmatch(r"\W*(LULUS|GAGAL)\s*[/(]\s*(PASS|FAIL)\W*", text, re.I)  # the verdict in both languages
-        if pair and (pair.group(1).upper() == "LULUS") == (pair.group(2).upper() == "PASS"):
-            return pair.group(1).upper()
+        # the verdict in both languages, in either order; the Malay word is given
+        pair = re.fullmatch(r"\W*(LULUS|GAGAL)\s*[/(]\s*(PASS|FAIL)\W*", text, re.I)
+        swapped = re.fullmatch(r"\W*(PASS|FAIL)\s*[/(]\s*(LULUS|GAGAL)\W*", text, re.I)
+        malay, english = (pair.group(1), pair.group(2)) if pair else (swapped.group(2), swapped.group(1)) if swapped else (None, None)
+        if malay and (malay.upper() == "LULUS") == (english.upper() == "PASS"):
+            return malay.upper()
         # a labelled verdict with what it failed on after a dash; words that hold another verdict say nothing
-        noted = re.fullmatch(r"\W*(" + _VERDICT + r")\s*[-\u2013]\s*([A-Za-z][A-Za-z ,/&]*)\W*", text, re.I)
-        if labelled and noted and not re.search(r"\b(?:" + _VERDICT + r")\b", noted.group(2), re.I):
+        noted = re.fullmatch(r"\W*(" + _VERDICT + r")\s*[-\u2013]\s*([A-Za-z0-9][A-Za-z0-9 ,/&]*)\W*", text, re.I)
+        # a verdict qualified after the dash ("LULUS - BERSYARAT") is not the bare verdict, as "LULUS BERSYARAT" is not
+        if labelled and noted and not re.search(r"\b(?:" + _VERDICT + r"|BERSYARAT|SYARAT|TIDAK(?!\s+BERKENAAN))\b", noted.group(2), re.I):
             return " ".join(noted.group(1).upper().split())
         return None
 
@@ -401,8 +433,14 @@ def _verdict(lines: list[dict], width: float) -> Optional[str]:
                          # a cell of a row whose item stands to its left is that item's verdict: the label heads a column
                          and not any(c[2] <= b[0] + 5 and abs((c[1] + c[3]) / 2 - (b[1] + b[3]) / 2) < 0.9 * height for c, _ in others)),
                         default=None)
-            labelled.append(next((said(found[1]) for found in (beside, under) if found and said(found[1])), None))
-        elif said(text) and not any(b[2] <= box[0] + 5 and abs((b[1] + b[3]) / 2 - level) < 0.9 * height for b, _ in others):
+            # a stamp printed right of the label and a little lower, clear of its column: the word wholly a verdict,
+            # whatever stands far to its left on its own row (a legend further down is out of reach)
+            lower = min(((b[1], t) for b, t in others if box[2] - 5 <= b[0] < box[2] + 0.42 * width
+                         and level <= (b[1] + b[3]) / 2 and b[1] < box[3] + 2.5 * height and _WHOLLY_VERDICT.fullmatch(t)),
+                        default=None)
+            labelled.append(next((said(found[1]) for found in (beside, under, lower) if found and said(found[1])), None))
+        elif said(text) and not any(b[2] <= box[0] + 5 and abs((b[1] + b[3]) / 2 - level) < 0.9 * height
+                                    and not (_VERDICT_LABEL.match(t) and not _clean(_VERDICT_LABEL.match(t).group(1))) for b, t in others):
             alone.append(said(text))
     found = {verdict for verdict in labelled if verdict} or set(alone)
     return found.pop() if len(found) == 1 else None
