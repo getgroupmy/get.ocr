@@ -34,7 +34,7 @@ def test_the_older_card_is_read_whole_with_its_seats_and_the_financier_s_claim()
     assert (f["certificate_serial"], f["seating_capacity"], f["ownership_claim"]) == ("7654321", "5", "NORTHWIND BANK BERHAD")
     # what stands at the right (the weights) and under the office's line is no value of the vehicle's
     assert f["weights"] is None and f["registration_conditions"] is None and f["origin_status"] is None
-    assert out["extra"] == {"ownership_claim_cancelled": False}
+    assert out["extra"] == {"ownership_claim_part_read": True, "ownership_claim_cancelled": False}
 
 
 def test_the_seats_are_a_number_beside_the_second_line_of_their_label_or_nothing():
