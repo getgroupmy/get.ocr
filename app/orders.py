@@ -301,6 +301,9 @@ def _read(page: dict) -> Optional[dict]:
         unsure = any(ln.get("quantity_unsure") for ln, _ in row)
         bare_name = unsure and not name and (name_at is None or abs(left - name_at) <= 0.8 * high)
         name = whole.strip() if bare_name else name
+        if (headed or labelled) and not first and not joined and not foot and not ended and re.match(r"\d{1,3}[^\W\d_]{2}", texts[0]) \
+                and not _GUESTS_AFTER.match(bare) and not _label_of(texts[0]) and (column is None or abs(left - column) <= 0.8 * high):
+            return None  # "2Stir-Fried Vege Sawi" where the quantities stand, its digits run into the name: not followed
         if (headed or labelled) and name and re.search(r"[^\W\d_]", name) and not foot and not _GUESTS_AFTER.match(bare):
             if len(texts) > (2 if first else 1) and re.fullmatch(r"\d{1,4}", texts[-1]):
                 return None  # a number at the row's end: the quantity stands there, or the rows are numbered
@@ -383,9 +386,15 @@ def _read(page: dict) -> Optional[dict]:
     for key in f:
         f[key] = f[key] if f[key] is not None else above.get(key, loose.get(key))
     f["items"] = items
-    # a row crossed off whole: its item is given, struck, but its name was read with the pen painted out of it
-    checks = [{"name": "item_names", "passed": False, "detail": f"item(s) {penned} were read from under a pen line drawn through "
-               "the whole row: a letter of the name may be wrong"}] if penned else []
+    # a row crossed off whole: its item is given, struck, but its name was read with the pen painted out of it; and
+    # a row of the list that holds print where nothing, or only a piece, was read (a pen of any colour through it,
+    # first and last row too): an item may be missing or cut short, and nothing here can tell which
+    said = ([f"item(s) {penned} were read from under a pen line drawn through the whole row: words of the name may be "
+             "lost or wrong"] if penned else []) + \
+        ([f"{len(page['lost_rows'])} row(s) of the list hold print that was not read, or a long line drawn through their "
+          "letters (crossed off whole by a pen?): an item may be missing, not marked struck, or its name cut short or "
+          "misread"] if page.get("lost_rows") else [])
+    checks = [{"name": "item_names", "passed": False, "detail": "; ".join(said)}] if said else []
     return {"fields": f, "checks": checks, "extra": {}, "page": page.get("page", 1), "list_key": "items", "rows": places}
 
 

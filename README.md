@@ -987,7 +987,10 @@ Check": items and quantities, no prices) gives `title`, `order_number`, `table`,
 `time`, `staff`, `service_type`, `store` and `items` (each with `quantity`, `name`, `short_name`,
 `notes`). Its check `item_quantities` says whether every item has a quantity; `tick_boxes` fails
 where some rows have a box and the box of another could not be read, and `item_names` where an item
-was read from under a pen line drawn through its whole row. There are no amounts to add up.
+was read from under a pen line drawn through its whole row, or where a row of the list holds print
+that was not read, or was read only in part. There are no amounts to add up. A row the reader lost, or
+a quantity it cannot know, always gives a failing check (or the slip goes to the model): never an
+answer with every check passed.
 
 It is read by where its lines stand, with no model asked (`read_by` is `labels`): the title, the
 labelled values after it ("Table # 13C", "No. Meja: 5", "Guest # 2", "Date :29/11/2026", "Order Time
@@ -1028,38 +1031,64 @@ paper titled "Order List", "Order Check", "Order Slip" or "Kitchen Order" that p
 named an order (it is the bill).
 
 Four things on such a slip come from the picture itself. The quantity standing alone and the pen
-stroke are looked for inside the reader, on every picture of every paper, wherever a column of
-quantities shows (two digits under each other, or under the quantity another line was read with):
-they are in the lines and the plain text of `/v1/ocr` too, and change the text of any paper with
-such a column (a quotation's "1 Air cond service" with a stroke through its 1 is given without the
-1). The squares and `[ ]` are looked for only when the page may be an order slip (`type=order`, or
-`auto` and the words say so) and a line starts with a digit or is struck:
+stroke through a quantity are looked for inside the reader, on every picture of every paper,
+wherever a column of quantities shows (two digits under each other, or under the quantity another
+line was read with): they are in the lines and the plain text of `/v1/ocr` too, and change the text
+of any paper with such a column (a quotation's "1 Air cond service" with a stroke through its 1 is
+given without the 1). A row crossed off whole is read again only on a page that `/v1/extract` or
+`/v1/analyse` (with `type=order` or `auto`) has recognised as an order slip it reads by position;
+never in `/v1/ocr`, and never on an invoice, a receipt, a delivery order, a menu or any other paper,
+whose text and fields stay as the reader gave them. The squares and `[ ]` are looked for only when the
+page may be an order slip (`type=order`, or `auto` and the words say so) and a line starts with a digit
+or is struck:
 
 - **A quantity standing alone** in front of an item ("1   Siu Mai King") is often missed by the
   line finder. The place in front of each line is read on its own and the quantity put back.
 - **A pen stroke through a quantity** (the kitchen crossing an item off): the line gets
   `"struck": true` and the item `"struck": true`. The digit under the stroke, whether the reader
   gave one through it or not, is told only by the digits printed clean on the same slip, compared
-  with the stroke left out, and only where they leave no doubt: at least two different digits
-  stand clean, the digit the reader gave (if any) is one of them, and one fits clearly best. A
-  crossed 1 reads as a 2 as readily as itself, and a crossed 2 among clean 1s fits the 1 nearly as
-  well as a crossed 1 does. Where the clean digits do not tell it, the line also gets
-  `"quantity_unsure": true` (its text keeps what the reader gave, if anything), the item keeps its
-  place, struck, with `quantity` null, and `item_quantities` fails. So a crossed digit on a slip
-  whose clean quantities are all 1 (or all 2) has no quantity.
-- **A pen line through a whole row**, quantity and name: the reader reads nothing of such a row.
-  Where the rows of the quantity column leave room with nothing read in it, and a long line of a
-  pen of another colour than the print runs there over print, the pen is painted out and the row
-  right of the quantity column read again (its lines get `"under_pen": true`); the quantity under
-  the pen is told as any crossed one is. The item is given, struck, and a second check,
-  `item_names`, fails: what lay under the pen is guessed, and a letter of the name may be wrong. A
-  line of the print's own colour through a whole row, or a row that cannot be read again, leaves
-  a name with no quantity or a gap: the slip then goes to the model where the reader can tell (a
-  line where a remark cannot stand), and is otherwise answered without that item.
+  with the stroke left out: at least two different digits must stand clean, the digit the reader
+  gave (if any) must be one of them, one must fit clearly best, and then either the reader's own
+  digit through the stroke (the one it gave, or the place read again with the pen painted out) must
+  be that digit, or the fit must be so close that no other digit reaches it. A crossed 1 reads as a 2
+  as readily as itself, and a crossed digit fits the nearest clean one well: a crossed 2 on a slip
+  whose clean digits are 1 and 3 fits the 1 at 0.95 of a perfect fit. Where the slip does not tell
+  it, the line also gets `"quantity_unsure": true` (its text keeps what the reader gave, if
+  anything), the item keeps its place, struck, with `quantity` null, and `item_quantities` fails. So
+  a crossed digit on a slip whose clean quantities are all 1 (or all 2) has no quantity, and neither
+  has a crossed digit printed clean nowhere else on the slip (a crossed 2 among clean 1s and 3s, a
+  crossed 4 among clean 1s and 2s). On a page recognised as an order slip only, a quantity the
+  reader read run into the name ("2Stir-Fried Vege Sawi") is split off where it stands at the
+  quantity column and is one digit; anywhere else the slip goes to the model. On any other paper
+  ("3M Scotch Tape", "3Ply Tissue", "2x Teh Tarik") the text stays as the reader gave it. Where the
+  reader gives a row in two pieces ("Stir-Fried Vege", "Sawi"), the quantity of the column goes to
+  the first piece only.
+- **A pen line through a whole row**, quantity and name: the reader reads nothing of such a row, or
+  only a scrap of it ("awi" of "Stir-Fried Vege Sawi"). On a page recognised as an order slip,
+  where the rows of the quantity column leave room with nothing read in it, and a long line of a pen
+  of another colour than the print runs there over print, the pen is painted out and the row right
+  of the quantity column read again (its lines get `"under_pen": true`); the quantity under the pen
+  is told as any crossed one is. The item is given, struck, and a second check, `item_names`, fails:
+  what lay under the pen is guessed, and whole words of the name may be lost or put in another
+  order (NASI LEMAK AYAM came out as "NL AYAM"). Whatever the pen's colour (a navy ballpoint, or the
+  print's own colour, which cannot be painted out), the first and the last row too: where the pitch
+  of the quantity column shows a row's room holding print and nothing was read there, or a row holds
+  a word or more of print beyond what was read, or a long straight line runs across the letters of a
+  row that was read (a pen of the print's own colour through its middle, or a pen of any other colour
+  anywhere on its letters: the reader reads such a row whole and may misread it, "Teh C" as "Tehre"),
+  `item_names` fails ("row(s) of the list hold print that was not read, or a long line drawn through
+  their letters"), whether or not the item could be read again; or the slip goes to the model where a
+  name stands with no quantity. Above the first quantity and below the last this is looked for as far
+  as the nearest line read there that holds a word (a scrap such as "J" the reader made of the pen is
+  none), a few rows' room at most, and a scrap covers only its own box: two rows crossed off together
+  at the top are not lost. A lost or crossed row never comes with every check passed.
 - **The `[ ]` or the small square printed at the end of a row (or at its start):** each item gets
   `"ticked"` true or false (null when the slip prints no such box). A square is found by its outline,
   or by its inside where a pen ran over the outline; a stroke that cuts the inside counts however
-  thin, and a tick that runs out over the edge or only touches the outline counts. The dark side of
+  thin, and a tick that runs out over the edge or only touches the outline counts on a sharp
+  picture. On a soft photo a tick that only touches the outline counts in a pen of another colour
+  than the print, but not in a black one: a black touching tick on a photo as soft as a blur of 1.2
+  or 1.5 pixels is not seen (`ticked` is false). The dark side of
   a shadow's edge and a fold through a square are no ink of a pen. Once squares show where the
   column stands, the same place at the end of every other row is looked at too, so a slip with
   every square ticked is read; one square on a slip with one item is read. A square or a tick the
@@ -1074,7 +1103,8 @@ degrees off level, keeps the heading, the first item and its square on their row
 joined to the line by where that line meets the column of squares, not by the middle of its box
 (on every picture; on a levelled one the two are the same). A tick in a pen of another colour that
 touches the outline from outside and runs on from it counts on a soft photo too, where it and the
-outline no longer make one piece of ink. Where the model read the slip it names no places: each
+outline no longer make one piece of ink; the colour is what tells it, so a black one there does not
+count. Where the model read the slip it names no places: each
 item's line is then looked up by its name, top to bottom, each line used once, and an item whose
 line has `"quantity_unsure"` is given no quantity there too.
 
@@ -1447,17 +1477,28 @@ the NAS: treat a failed call as "no text yet", not as a blocker.
   drawn wholly beside its square, not touching it, is not seen (`ticked` is false): a mark beside a square
   may be the row's or a neighbour's, or no tick at all, and is left to your app or a person; the reader
   may read such a mark as a letter and add it to the item's name ("NASI LEMAK AYAM KARI L"). A pen of the
-  print's own colour is seen only as a long straight slanted stroke (tried on a made-up slip only). A
-  crossed digit is told only among the digits printed clean on the same slip, and only where two
-  different ones stand clean; otherwise the item has no quantity and fails `item_quantities` (a crossed 2
-  among clean 1s, a crossed 1 among clean 2s, a crossed digit on a slip of 1s), and a crossed digit that
-  stands clean nowhere else on the paper may still be taken for the nearest clean one (a crossed 2 on a
-  menu numbered 1, 3, 4, 5 is given as 1). A quantity column needs two digits under each
+  print's own colour is seen as a stroke only where it is a long straight slanted one; a level line of
+  it across a row's letters is not taken for a stroke (the item is not struck) but fails `item_names`
+  (tried on made-up slips only). A
+  crossed digit is told only among the digits printed clean on the same slip, only where two
+  different ones stand clean, and only where the reader's own digit through the stroke agrees or the
+  fit is one no other digit reaches; otherwise the item has no quantity and fails `item_quantities` (a
+  crossed 2 among clean 1s, a crossed 1 among clean 2s, a crossed digit on a slip of 1s, a crossed 2
+  among clean 1s and 3s). On a real photo a crossed digit fits its own clean print less closely than
+  on a drawn slip, so more crossed quantities will come back null than here; where the reader's digit
+  through the stroke agrees with the nearest clean one and both are wrong, the wrong digit is still
+  given. A quantity column needs two digits under each
   other to be believed: without one, no quantity is put back and no stroke is seen, and a name whose
   quantity was not read gives the slip to the model (most rows crossed, a crossed quantity the reader
-  made nothing of). A row crossed off whole is read again only under a pen of another colour than the
-  print, and its name may be wrong (`item_names` fails); two such rows next but one to each other may
-  leave the slip to the model. A heading in the list and a remark that holds a figure give the slip to
+  made nothing of). A row crossed off whole is read again only on an order slip read by position, and
+  only under a pen of another colour than the print; its name may lose or reorder whole words
+  (`item_names` fails). Under a pen of the print's own colour, or a dark navy one, it is not read
+  again: the row is told as print that was not read and `item_names` fails, or the slip goes to the
+  model. That a row holds unread print is told by the upright strokes of its letters between the rows
+  of the quantity column, above the first and below the last as far as the nearest worded line: a row
+  whose print is faint, or a row of figures or signs the reader did not read (a row of stars), can fail
+  the check too, and so can a row read right with a pen line across its letters (a navy line through
+  a row the reader read whole, struck). Two crossed rows next but one to each other may leave the slip to the model. A heading in the list and a remark that holds a figure give the slip to
   the model, which is slower; what a stroke or a tick means is for your app to say. A missing space inside
   a name ("VegeHong") is the reader's and is not corrected.
 - **The review view is a viewer.** In Try it, the first three pages are shown as they were read, with

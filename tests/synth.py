@@ -263,17 +263,19 @@ def qr_page(text: str, lines: list[str]) -> bytes:
     return buf.getvalue()
 
 
-def order_slip(struck=(0, 2), ticked=(3,), pen=(170, 70, 30), quantities="11112", whole=()):
+def order_slip(struck=(0, 2), ticked=(3,), pen=(170, 70, 30), quantities="11112", whole=(), names=None, whole_dy=-12):
     """A kitchen order slip as a photo would show it: each quantity stands alone in front of its
     item, a blue pen stroke crosses some, and a [ ] ends every row. `quantities`: one digit for each of the five
-    rows; `whole`: the rows a pen line crosses off whole, quantity and name. Returns the PNG bytes."""
+    rows; `whole`: the rows a pen line crosses off whole, quantity and name, `whole_dy` from the foot of the letters;
+    `names`: five other names. Returns the PNG bytes."""
     import cv2
     import numpy as np
     img = np.full((760, 900, 3), 245, np.uint8)
     font, ink = cv2.FONT_HERSHEY_DUPLEX, (40, 45, 60)
     for y, text in ((70, "** Order List **"), (120, "Table No: 2A"), (170, "Date : 25/11/2026 8:19 PM")):
         cv2.putText(img, text, (60, y), font, 1.0, ink, 2, cv2.LINE_AA)
-    items = list(zip(quantities, ("Stir-Fried Vege Sawi", "Vegetarian Fried Rice", "Quarter Roasted Chicken", "Siu Mai King", "Filtered Water")))
+    items = list(zip(quantities, names or ("Stir-Fried Vege Sawi", "Vegetarian Fried Rice", "Quarter Roasted Chicken", "Siu Mai King",
+                                           "Filtered Water")))
     for n, (qty, name) in enumerate(items):
         y = 260 + 60 * n
         cv2.putText(img, qty, (62, y), font, 1.0, ink, 2, cv2.LINE_AA)
@@ -283,7 +285,7 @@ def order_slip(struck=(0, 2), ticked=(3,), pen=(170, 70, 30), quantities="11112"
         if n in struck:
             cv2.line(img, (30, y + 22), (105, y - 40), pen, 4, cv2.LINE_AA)  # a blue pen, unless told otherwise
         if n in whole:
-            cv2.line(img, (42, y - 12), (662, y - 12), pen, 3, cv2.LINE_AA)
+            cv2.line(img, (42, y + whole_dy), (662, y + whole_dy), pen, 3, cv2.LINE_AA)
         if n in ticked:
             cv2.line(img, (785, y - 12), (797, y), pen, 4, cv2.LINE_AA)
             cv2.line(img, (797, y), (820, y - 28), pen, 4, cv2.LINE_AA)

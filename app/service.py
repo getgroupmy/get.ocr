@@ -14,7 +14,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, scripts, signatures, storage, vision, webhooks
+from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, orders, scripts, signatures, storage, vision, webhooks
 from .config import get_settings
 from .db import ApiClient, Correction, DocumentRecord, Job, Route, Seen, Usage, session_scope, utcnow
 from .documents import Document, parse_pages
@@ -130,6 +130,13 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                 if turned:  # the page lay on its side: positions are given on the page turned upright
                     page.image = upright
                     out.update(width=upright.shape[1], height=upright.shape[0], rotated=turned)
+                if options.get("extract") in ("order", "auto") and as_card is None and orders.is_slip(lines):
+                    # an order slip read by position, and only such a page: a row crossed off whole by a pen is read
+                    # again, and a row of the list holding print that nothing was read of is told to the slip's reader
+                    # (lost_rows), which fails a check for it. The text and lines of any other paper stay as read.
+                    lines, lost = lists.slip_rows(page.image, lines)
+                    if lost:
+                        out["lost_rows"] = lost
                 conf = round(sum(ln["confidence"] for ln in lines) / len(lines), 4) if lines else None
                 out.update(source="ocr", text=engine.layout_text(lines), confidence=conf,
                            quality=engine.quality(page.image))
@@ -347,7 +354,7 @@ def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
     if "read" in want:
         # the pages as POST /v1/ocr gives them: with their lines unless only text was asked for, and with
         # their codes only where codes were asked for
-        drop = {"list_marks"} | ({"lines"} if options.get("detail") == "text" else set()) | \
+        drop = {"list_marks", "lost_rows"} | ({"lines"} if options.get("detail") == "text" else set()) | \
             (set() if options.get("codes") else {"codes"})
         out["read"] = {"text": ocr["text"], "pages": [{k: v for k, v in p.items() if k not in drop} for p in ocr["pages"]]}
     out.update(engine=ocr["engine"], kind=ocr["kind"], file=ocr["file"], page_count=ocr["page_count"],

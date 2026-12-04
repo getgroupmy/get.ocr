@@ -846,10 +846,199 @@ def test_a_pen_line_through_a_whole_row_does_not_lose_the_item(client, api_key, 
     by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(), ticked=(), quantities="21121", whole=(1,)))
     assert by == "labels" and items == [(q, name, n == 1) for n, (q, name) in enumerate(zip((2, 1, 1, 2, 1), NAMES))]
     assert checks == {"item_quantities": True, "item_names": False}
-    # two rows crossed off whole, every other row: either all five items, or the slip is the model's
+    # two rows crossed off whole, every other row: the slip is the model's, or its names fail
+    from app import lists
     img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=(), ticked=(), quantities="21121", whole=(1, 3)), np.uint8), cv2.IMREAD_COLOR)
-    out = orders.parse([{"page": 1, "lines": engine.read(img)}])
-    assert out is None or (len(out["fields"]["items"]) == 5 and [c["name"] for c in out["checks"]] == ["item_names"])
+    lines = engine.read(img)
+    assert not any(ln.get("under_pen") for ln in lines)  # the reader alone never reads a row again: only a slip's reader does
+    lines, lost = lists.slip_rows(img, lines)
+    out = orders.parse([{"page": 1, "lines": lines, "lost_rows": lost}])
+    assert out is None or [(c["name"], c["passed"]) for c in out["checks"]] == [("item_names", False)]
+
+
+def _blank_order() -> dict:
+    """What the stand-in model answers for a slip the reader by position gives up: nothing."""
+    return {k: ([] if spec.get("type") == "array" else None) for k, spec in extract.ORDER_SCHEMA["properties"].items()}
+
+
+def test_a_crossed_digit_printed_clean_nowhere_else_on_the_slip_is_given_no_quantity(client, api_key, need_engine, fake_model):  # noqa: F811
+    """What a third review found: a crossed 2 on a slip whose clean digits are 1 and 3 (a crossed 4 among 1s and 2s)
+    fits the nearest clean digit well, and was given as that digit with every check passed. Neither the reader's own
+    reading through the stroke nor a fit no other digit could reach tells it, so the item has no quantity."""
+    for quantities in ("21313", "41212"):
+        by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(0,), ticked=(), quantities=quantities))
+        want = [None] + [float(q) for q in quantities[1:]]
+        assert by == "labels" and items == [(q, name, n == 0) for n, (q, name) in enumerate(zip(want, NAMES))], (quantities, items)
+        assert checks["item_quantities"] is False, quantities
+    # a crossed digit printed clean elsewhere on the slip is still told
+    by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(2,), ticked=(), quantities="13232"))
+    assert items[2] == (2.0, NAMES[2], True) and checks["item_quantities"] is True
+
+
+def test_a_row_crossed_off_whole_is_never_lost_with_every_check_passed(client, api_key, need_engine, fake_model):  # noqa: F811
+    """The first and the last row crossed off whole, in a bright pen, a navy ballpoint and a pen of the print's own
+    colour: the item is read again from under the pen (its name fails item_names), or the row is told as one whose
+    print was not read (item_names fails), or the slip goes to the model. Never four items with every check passed."""
+    answers, _ = fake_model
+    for pen in ((170, 70, 30), (70, 30, 20), (40, 45, 60)):  # blue, green, red parts
+        for row in (0, 4):
+            answers[:] = [_blank_order()]
+            by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(), ticked=(), quantities="21121", whole=(row,), pen=pen))
+            if by != "labels":
+                continue  # the model read it
+            assert checks.get("item_names") is False, (pen, row, checks, items)
+            others = [(q, name) for n, (q, name) in enumerate(zip((2.0, 1.0, 1.0, 2.0, 1.0), NAMES)) if n != row]
+            assert all(it in [(q, name) for q, name, _ in items] for it in others), (pen, row, items)
+            if pen == (170, 70, 30):  # a pen of another colour: painted out, the row read again, the item kept, struck
+                assert len(items) == 5 and items[row][2] is True, (row, items)
+    # a row read only in part under a pen line: the rest of its print was not read, and its name fails too
+    import cv2
+    import numpy as np
+
+    from app import lists
+    img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=(), ticked=(), quantities="21121"), np.uint8), cv2.IMREAD_COLOR)
+    lines = engine.read(img)
+    assert lists.slip_rows(img, lines) == (lines, [])  # a clean slip: nothing added, no row lost
+    short = [{**ln, "text": "Qua", "box": [[128, 360], [190, 360], [190, 382], [128, 382]]} if "Quarter" in ln["text"] else ln for ln in lines]
+    assert len(lists.slip_rows(img, short)[1]) == 1
+
+
+def test_rows_crossed_off_whole_are_never_lost_or_misread_with_every_check_passed(client, api_key, need_engine, fake_model):  # noqa: F811
+    """What a fourth review found. Short names: two rows crossed off together at the top of the list (the first two
+    rooms above the first quantity read, and a scrap "J" the reader made of the pen over the second), and a pen of
+    the print's own colour through the last row, the last two or the first (the reader reads the row whole, "Teh C"
+    as "Tehre", and nothing told the line): every check passed. Now the names fail, or the slip is the model's."""
+    answers, _ = fake_model
+    short = ("Teh O", "Kopi", "Milo Ais", "Roti", "Teh C")
+    for whole, pen in (((0, 1), (70, 30, 20)), ((4,), (40, 45, 60)), ((3, 4), (40, 45, 60)), ((0,), (40, 45, 60))):
+        answers[:] = [_blank_order()]
+        by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(), ticked=(), quantities="21121", whole=whole, pen=pen,
+                                                                          names=short))
+        assert by != "labels" or checks.get("item_names") is False, (whole, pen, checks, items)
+    # a clean slip of short names: every check passes, nothing taken for a lost row
+    by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(), ticked=(), quantities="21121", names=short))
+    assert by == "labels" and all(checks.values()) and len(items) == 5, (checks, items)
+
+
+def test_a_row_the_reader_splits_under_a_pen_line_gets_its_quantity_once(client, api_key, need_engine, fake_model):  # noqa: F811
+    """A navy pen drawn low through the first row: the reader gives "Stir-Fried Vege" and "Sawi", and the crossed
+    2 at the column was put in front of both, the name coming out "Stir-Fried Vege 2 Sawi" with every check passed.
+    The quantity of the column belongs to the row's first piece only."""
+    answers, _ = fake_model
+    answers[:] = [_blank_order()]
+    by, checks, items = _slip_items(client, api_key, synth.order_slip(struck=(), ticked=(), quantities="21121", whole=(0,),
+                                                                      pen=(70, 30, 20), whole_dy=-4))
+    if by == "labels":
+        assert not any(" 2 " in name or name[:2] == "2 " for _, name, _ in items), items
+        assert items[0][1] == NAMES[0] or checks.get("item_names") is False, (checks, items)
+    # the row as the reader gave it in the review: two pieces, the second's box near the first's end, the 2 not read
+    import cv2
+    import numpy as np
+
+    from app import lists
+
+    def at(text, x0, y0, x1, y1):
+        return {"text": text, "confidence": 0.9, "box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+    img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=(0,), ticked=(), quantities="21121"), np.uint8), cv2.IMREAD_COLOR)
+    lines = [at("Table No: 2A", 55, 93, 245, 126), at("Stir-Fried Vege", 126, 234, 370, 261), at("Sawi", 361, 236, 437, 260),
+             at("1", 58, 296, 84, 325), at("Vegetarian Fried Rice", 127, 293, 455, 329), at("1", 58, 356, 84, 385),
+             at("Quarter Roasted Chicken", 128, 355, 506, 385), at("2", 58, 415, 84, 445), at("Siu Mai King", 122, 411, 313, 451),
+             at("1", 58, 476, 84, 504), at("Filtered Water", 125, 472, 346, 505)]
+    out = lists.leading_quantities(img, lines)
+    assert out[2]["text"] == "Sawi" and not out[2].get("struck"), out[:3]
+    assert out[1]["text"] in ("2 Stir-Fried Vege", "Stir-Fried Vege") and out[1].get("struck"), out[:3]
+
+
+def test_a_quantity_run_into_a_name_on_another_paper_stays_as_read(need_engine):
+    """The split of a quantity run into its name is for an order slip only: on a delivery order "3M Scotch Tape" and
+    "3Ply Tissue", on a receipt "2x Teh Tarik", stand at the quantity column and stay as the reader gave them, as
+    before the split was made."""
+    import cv2
+    import numpy as np
+
+    from app import lists
+
+    def at(text, x0, y0, x1, y1):
+        return {"text": text, "confidence": 0.9, "box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+    img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=(), ticked=()), np.uint8), cv2.IMREAD_COLOR)
+    for first in ("3M Scotch Tape", "3Ply Tissue", "2x Teh Tarik", "1StaplerHeavy Duty"):
+        lines = [at("DELIVERY ORDER", 54, 42, 278, 75), at(first, 58, 231, 440, 270), at("1", 60, 298, 82, 323),
+                 at("Vegetarian Fried Rice", 128, 295, 453, 328), at("1", 58, 355, 84, 385), at("Quarter Roasted Chicken", 128, 355, 506, 385),
+                 at("2 Filtered Water", 58, 472, 346, 507)]
+        assert [ln["text"] for ln in lists.leading_quantities(img, lines)][:2] == ["DELIVERY ORDER", first], first
+
+
+def test_a_quantity_run_into_the_name_is_split_at_the_column_or_the_slip_is_given_up(need_engine):
+    """"2Stir-Fried Vege Sawi": the reader gave the first row's quantity with no space before the name. At the
+    quantity column one digit run into a name is the row's quantity, crossed or not; anywhere else, or of more than
+    one digit, nothing can tell it, and the slip is not followed."""
+    import cv2
+    import numpy as np
+
+    from app import lists, orders
+
+    def at(text, x0, y0, x1, y1):
+        return {"text": text, "confidence": 0.9, "box": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+
+    def read(struck, first):
+        img = cv2.imdecode(np.frombuffer(synth.order_slip(struck=struck, ticked=()), np.uint8), cv2.IMREAD_COLOR)
+        lines = [at("** Order List **", 54, 42, 278, 75), at("Table No: 2A", 56, 95, 242, 125), at(first, 58, 231, 440, 270),
+                 at("1", 60, 298, 82, 323), at("Vegetarian Fried Rice", 128, 295, 453, 328), at("1", 58, 355, 84, 385),
+                 at("Quarter Roasted Chicken", 128, 355, 506, 385), at("1", 58, 417, 84, 445), at("Siu Mai King", 123, 411, 313, 450),
+                 at("2", 58, 476, 85, 505), at("Filtered Water", 125, 472, 346, 507)]
+        assert lists.leading_quantities(img, lines)[2]["text"] == first  # on any page not known to be a slip it stays
+        return lists.slip_rows(img, lines)[0]
+    out = read((), "1Stir-Fried Vege Sawi")
+    assert (out[2]["text"], out[2].get("struck")) == ("1 Stir-Fried Vege Sawi", None)
+    items = orders.parse([{"page": 1, "lines": out}])["fields"]["items"]
+    assert [(i["quantity"], i["name"]) for i in items][0] == (1.0, "Stir-Fried Vege Sawi") and len(items) == 5
+    out = read((0,), "2Stir-Fried Vege Sawi")  # crossed, and read as a 2: told against the clean digits as any crossed one
+    assert (out[2]["text"], out[2].get("struck")) == ("1 Stir-Fried Vege Sawi", True)
+    # where the reader by position meets such a row unsplit, it gives the slip up
+    rows = [at("Order List", 60, 40, 220, 70), at("Table No: 4", 60, 90, 236, 120), at("2Stir-Fried Vege Sawi", 60, 140, 400, 170),
+            at("1", 62, 190, 78, 220), at("Siu Mai King", 130, 190, 322, 220), at("2", 62, 240, 78, 270), at("Filtered Water", 130, 240, 354, 270)]
+    assert orders.parse([{"page": 1, "lines": rows}]) is None
+
+
+def test_a_pen_line_through_a_row_of_another_paper_changes_nothing(client, api_key, need_engine, fake_model, monkeypatch):  # noqa: F811
+    """A row crossed off whole is read again only on a page known to be an order slip read by position: the text and
+    fields of a receipt, an invoice or a menu with a column of quantities and a pen line through a row stay as the
+    reader gave them, whatever the call."""
+    import cv2
+    import numpy as np
+
+    from app import lists
+    calls = []
+    real = lists._under_a_pen
+
+    def watched(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(lists, "_under_a_pen", watched)
+    img = np.full((620, 900, 3), 245, np.uint8)
+    font, ink = cv2.FONT_HERSHEY_DUPLEX, (40, 45, 60)
+    for y, text in ((70, "RESTORAN MAJU JAYA"), (120, "RECEIPT No: R-20417")):
+        cv2.putText(img, text, (60, y), font, 1.0, ink, 2, cv2.LINE_AA)
+    for n, (qty, name, amount) in enumerate((("1", "Nasi Lemak Ayam", "18.00"), ("2", "Teh Tarik", "7.00"), ("1", "Roti Canai", "2.50"),
+                                             ("1", "Mee Goreng", "9.00"))):
+        y = 220 + 60 * n
+        for x, text in ((62, qty), (130, name), (700, amount)):
+            cv2.putText(img, text, (x, y), font, 1.0, ink, 2, cv2.LINE_AA)
+    cv2.line(img, (42, 268), (800, 268), (170, 70, 30), 3, cv2.LINE_AA)  # through the second row, quantity, name and amount
+    cv2.putText(img, "TOTAL 36.50", (500, 520), font, 1.0, ink, 2, cv2.LINE_AA)
+    picture = cv2.imencode(".png", img)[1].tobytes()
+    plain = engine.layout_text(engine.read(img))  # as the reader gives it, before any re-reading
+    r = client.post("/v1/ocr", files={"file": ("receipt.png", picture, "image/png")}, headers=api_key)
+    assert r.status_code == 200 and not any(ln.get("under_pen") for ln in r.json()["pages"][0]["lines"])
+    assert r.json()["text"] == plain
+    fake_model[0][:] = [_blank_order()]
+    r = client.post("/v1/extract", files={"file": ("receipt.png", picture, "image/png")}, data={"type": "order", "include_text": "true"},
+                    headers=api_key)
+    assert r.status_code == 200 and r.json()["read_by"] != "labels" and r.json()["text"] == plain
+    assert calls == []
+    # the same pen line on an order slip: read again there
+    _slip_items(client, api_key, synth.order_slip(struck=(), ticked=(), quantities="21121", whole=(1,)))
+    assert calls == [1]
 
 
 def test_a_slip_lines_by_hand_keep_every_item_or_give_up():
