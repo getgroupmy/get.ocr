@@ -35,15 +35,20 @@ def _fields(spec: str) -> dict:
 
 
 def _doc(label: str, what: str, fields: str, rows: Optional[tuple] = None, checks: tuple = (), words: str = "",
-         hints: str = "", name: str = "") -> dict:
+         hints: str = "", name: str = "", title: str = "", unlike: str = "") -> dict:
     """`words`: what a paper of the kind prints; three different ones name it. `name`: what the paper calls
     itself, for a kind whose other words are those of its subject and stand on many papers that are not it (a
     notice to e-hailing drivers, a letter about a course): its words count only where the name stands as a
-    line of its own."""
+    line of its own. `title`: what the paper calls itself where its other words are shared with a kind more
+    often seen (a clinic's sick-leave certificate and its bill); standing as a line of its own, it counts as two
+    more words. `unlike`: the title of another paper that uses the kind's words (a car's rental agreement and a
+    house's); where one stands as a line of its own, the kind's words do not count."""
     return {"label": label, "what": what, "fields": _fields(fields),
             "rows": (rows[0], _fields(rows[1])) if rows else None, "checks": checks,
             "words": re.compile(words, re.I) if words else None, "hints": hints,
-            "name": re.compile(name, re.I) if name else None}
+            "name": re.compile(name, re.I) if name else None,
+            "title": re.compile(title, re.I) if title else None,
+            "unlike": re.compile(unlike, re.I) if unlike else None}
 
 
 DOCS: dict[str, dict] = {
@@ -231,7 +236,10 @@ DOCS: dict[str, dict] = {
         "monthly_rent:n, security_deposit:n, utility_deposit:n, currency",
         checks=(("order", "term", "start_date", "end_date"),),
         words=r"tenancy agreement|perjanjian penyewaan|perjanjian sewa\b|landlord|tuan rumah|the tenant|penyewa|"
-              r"monthly rent(?:al)?|sewa bulanan|security deposit"),
+              r"monthly rent(?:al)?|sewa bulanan|security deposit",
+        unlike=r"perjanjian\s*sewa(?:an)?\s*(?:beli\s*)?(?:kenderaan|kereta|motosikal|motorsikal|van|lori|bas|teksi)|"
+               r"(?:vehicle|car|motorcycle|van|lorry|bus|taxi)\s*(?:rental|hire|lease)\s*agreement|"
+               r"sewa(?:an)?\s*(?:kenderaan|kereta)"),
     "employment_letter": _doc(
         "Letter of offer or employment letter", "a letter of offer or employment contract",
         "employer_name, employee_name, id_number, position, letter_date:d, start_date:d, basic_salary:n, allowances:n, "
@@ -284,7 +292,11 @@ DOCS: dict[str, dict] = {
         "Medical certificate (MC)", "a medical certificate of sick leave",
         "clinic_name, patient_name, id_number, doctor_name, serial_number, issue_date:d, start_date:d, end_date:d, days:n",
         checks=(("order", "leave", "start_date", "end_date"), ("days", "days", "start_date", "end_date", "days")),
-        words=r"medical certificate|sijil cuti sakit|sijil sakit|unfit for (?:duty|work)|cuti sakit|tidak sihat untuk"),
+        # "sijil" is looked for before the words it heads, so that the title "SIJIL CUTI SAKIT" counts as two words
+        # (sijil, cuti sakit) and not one: a clinic's bill shares the clinic's name, "pesakit" and "rawatan" with it
+        words=r"medical certificate|sijil(?=\s*(?:cuti\s*)?sakit)|cuti sakit|"
+              r"unfit for (?:duty|work)|tidak sihat untuk|sick leave",
+        title=r"medical\s*certificate|sijil\s*(?:cuti\s*)?sakit"),
     "insurance_claim": _doc(
         "Insurance claim form", "an insurance or takaful claim form",
         "insurer_name, policy_number, claim_number, claimant_name, id_number, plate_number, incident_date:d, "
@@ -865,27 +877,57 @@ def prompt(kind: str) -> str:
     return text + "\n- The field names say what each value is. Amounts are as printed, without the currency."
 
 
+# a piece that ends as a sentence does ("... semasa bertugas.") is a sentence, not a title
+_SENTENCE_END = re.compile(r"[.!?]\W*$")
+# a name that stands after these on the line is the thing applied for, not the paper itself
+_APPLYING = re.compile(r"\b(?:borang|permohonan|memohon|application|apply(?:ing)?)\b", re.I)
+# a word all in small letters: a title is printed in capitals or with each word capitalised, a sentence is not,
+# whether or not the OCR kept its full stop ("Sila bawa Kad Pemandu semasa bertugas")
+_SMALL_WORD = re.compile(r"(?<![\w'-])[a-z]{2,}(?![\w'-])")
+
+
+def _in_sentence(piece: str, found) -> bool:  # noqa: ANN001
+    """Whether a name found in a piece of text stands in a sentence: the piece ends as one does, or small words
+    lead up to the name or run on after it."""
+    return ((len(piece.split()) > 3 and bool(_SENTENCE_END.search(piece)))
+            or bool(_SMALL_WORD.search(piece[:found.start()]))
+            or len(_SMALL_WORD.findall(piece[found.end():])) >= 3)
+
+
 def _own_line(name, text: str) -> bool:  # noqa: ANN001
     """Whether a text holds a kind's name as a title does: on a short line or in a cell of its own, not in a
-    sentence ("the certificate of attendance will be issued to those who ...") and not as a label."""
-    return any(len(piece.split()) <= 8 and name.search(piece) and not headings.is_label(piece)
-               for piece in re.split(r"\n|\s{2,}", text))
+    sentence ("the certificate of attendance will be issued to those who ...", "Semua pemandu mesti membawa Kad
+    Pemandu semasa bertugas."), not as a label and not as what a form applies for ("Borang Permohonan Sijil
+    Kelakuan Baik")."""
+    for piece in re.split(r"\n|\s{2,}", text):
+        found = name.search(piece)
+        if (found and len(piece.split()) <= 8 and not headings.is_label(piece)
+                and not _in_sentence(piece, found)
+                and not _APPLYING.search(piece[:found.start()])):
+            return True
+    return False
 
 
 def hits(kind: str, text: str) -> int:
-    """How many different words of a kind a text uses; none where the kind is known by its name and the text
-    does not print it as a line of its own."""
+    """How many different words of a kind a text uses, and two more for its title on a line of its own; none
+    where the kind is known by its name and the text does not print it as a line of its own, or where the text
+    prints as one the title of a paper it is unlike."""
     d = DOCS[kind]
-    if d["words"] is None or (d["name"] is not None and not _own_line(d["name"], text)):
+    if (d["words"] is None or (d["name"] is not None and not _own_line(d["name"], text))
+            or (d["unlike"] is not None and _own_line(d["unlike"], text))):
         return 0
-    return len({m.lower() for m in d["words"].findall(text)})
+    found = len({m.lower() for m in d["words"].findall(text)})
+    return found + 2 if found and d["title"] is not None and _own_line(d["title"], text) else found
 
 
 def guess(text: str) -> Optional[str]:
-    """The catalogue kind whose words the text uses most, when it uses at least three different ones."""
-    best, best_hits = None, 2
+    """The catalogue kind whose words the text uses most, when it uses at least three different ones; of two
+    that use as many, the one whose title stands on a line of its own (a clinic's sick-leave certificate, which
+    prints the clinic's name and "patient" as its bill does)."""
+    best, best_hits = None, (2, False)
     for kind in DOCS:
         found = hits(kind, text)
-        if found > best_hits:
-            best, best_hits = kind, found
+        titled = found > 0 and DOCS[kind]["title"] is not None and _own_line(DOCS[kind]["title"], text)
+        if (found, titled) > best_hits:
+            best, best_hits = kind, (found, titled)
     return best

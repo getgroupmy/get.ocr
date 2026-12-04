@@ -172,3 +172,55 @@ def test_table_needs_no_model(client, api_key, need_engine):
         assert r.json()["error"] == "no_table"
     else:
         assert r.status_code == 200 and r.json()["read_by"] == "table" and r.json()["model_calls"] == 0
+
+
+def test_a_driver_cards_name_in_a_sentence_does_not_name_a_notice_to_drivers():
+    notice = ("NOTIS KEPADA PEMANDU E-HAILING\nSemua pemandu mesti membawa Kad Pemandu semasa bertugas.\n"
+              "Arahan APAD berkuat kuasa segera.")
+    assert extract.by_words([notice]) is None
+    # OCR often drops the full stop: the small words still show a sentence
+    notice = "NOTIS KEPADA PEMANDU E-HAILING\nSila bawa Kad Pemandu semasa bertugas\nArahan APAD berkuat kuasa segera."
+    assert extract.by_words([notice]) is None
+    # the card itself, its title on a line of its own, is still named
+    assert extract.by_words(["KAD PEMANDU\nE-HAILING\nAPAD\nJenis Perkhidmatan: E-hailing"]) == "driver_card"
+
+
+def test_a_certificates_name_in_a_sentence_or_as_what_a_form_applies_for_does_not_name_the_paper():
+    letter = ("Kepada peserta,\nAnda akan menerima Sijil Kehadiran selepas kursus.\n"
+              "Kursus PSV ini telah dihadiri oleh 30 orang.\nTelah menghadiri sesi pertama.")
+    assert extract.by_words([letter]) is None
+    letter = ("Kepada peserta\nAnda akan menerima Sijil Kehadiran selepas kursus\nKursus PSV\n"
+              "Telah menghadiri sesi pertama")
+    assert extract.by_words([letter]) is None
+    form = ("BORANG PERMOHONAN SIJIL KELAKUAN BAIK\nNama:\nAdakah anda mempunyai rekod jenayah?  Ya / Tidak\n"
+            "Tujuan: Good conduct untuk majikan")
+    assert extract.by_words([form]) is None
+    # the certificates themselves, their title on a line of its own, are still named
+    assert extract.by_words(["SIJIL KEHADIRAN\nKursus PSV\nTelah menghadiri kursus"]) == "certificate"
+    assert extract.by_words(["SIJIL KELAKUAN BAIK\nRekod jenayah: tiada\nGood conduct"]) == "certificate"
+    assert extract.by_words(["Sijil Kehadiran\nKursus PSV\nTelah menghadiri kursus"]) == "certificate"
+
+
+def test_a_vehicle_rental_agreement_is_not_a_tenancy_agreement():
+    vehicle = "PERJANJIAN SEWA KENDERAAN\nPenyewa: PEMANDU CONTOH\nSewa bulanan: RM 1,200"
+    assert doctypes.hits("tenancy_agreement", vehicle) == 0
+    assert extract.by_words([vehicle]) != "tenancy_agreement"
+    for vehicle in ("PERJANJIAN SEWA KERETA\nPenyewa: PEMANDU CONTOH\nSewa bulanan: RM 1,000",
+                    "PERJANJIAN SEWA KENDERAAN\nPenyewa: PEMANDU CONTOH\nSewa bulanan: RM 1,000\n"
+                    "Security deposit: RM 500"):
+        assert extract.by_words([vehicle]) != "tenancy_agreement"
+    house = "PERJANJIAN SEWA\nTuan rumah: PEMILIK CONTOH\nPenyewa: PENYEWA CONTOH\nSewa bulanan: RM 900"
+    assert extract.by_words([house]) == "tenancy_agreement"
+    assert extract.by_words(["PERJANJIAN SEWA RUMAH" + house[len("PERJANJIAN SEWA"):]]) == "tenancy_agreement"
+
+
+def test_a_sick_leave_certificate_that_prints_its_title_is_not_a_clinics_bill():
+    mc = ("KLINIK CONTOH\nSIJIL CUTI SAKIT\nNama pesakit: PESAKIT CONTOH\n"
+          "Disahkan tidak sihat untuk bertugas selama 2 hari\nRawatan susulan: tiada")
+    assert extract.by_words([mc]) == "medical_certificate"
+    for mc in ("KLINIK CONTOH\nSIJIL CUTI SAKIT\nNama pesakit: PESAKIT CONTOH\nCuti sakit 2 hari\nRawatan susulan: tiada",
+               "KLINIK CONTOH\nSIJIL SAKIT\nNama pesakit: PESAKIT CONTOH\nTidak sihat untuk bekerja\nRawatan: tiada",
+               "CLINIC CONTOH\nMEDICAL CERTIFICATE\nPatient: PESAKIT CONTOH\nunfit for duty 2 days\nConsultation done"):
+        assert extract.by_words([mc]) == "medical_certificate"
+    bill = "KLINIK CONTOH\nBIL\nNama pesakit: PESAKIT CONTOH\nRawatan: RM 30\nUbat: RM 12"
+    assert extract.by_words([bill]) == "medical_bill"

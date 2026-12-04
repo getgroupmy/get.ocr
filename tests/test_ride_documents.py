@@ -434,14 +434,16 @@ ABOUT = {
 
 def test_words_about_a_kinds_subject_do_not_name_it_where_its_own_name_is_not_a_line_of_the_page():
     """A notice to e-hailing drivers uses the driver card's words, and a sick note the medical report's."""
+    # the sick note prints its own title, "MEDICAL CERTIFICATE", on a line of its own: it is named what it is
     assert {kind: [doctypes.guess(text) for text in texts] for kind, texts in ABOUT.items()} == {
-        "driver_card": [None] * 5, "certificate": [None] * 3}
+        "driver_card": [None] * 5, "certificate": ["medical_certificate", None, None]}
     assert all(doctypes.hits(kind, text) == 0 for kind, texts in ABOUT.items() for text in texts)
     for kind, texts in ABOUT.items():
         for text in texts:
             pages = [{"page": 1, "lines": [], "text": text}]
             said = extract.describe(pages, [text], [kind])
-            assert (said["type"], said["matches_expected"]) == (None, None), text  # not confirmed, and not denied
+            sick_note = text == ABOUT["certificate"][0]
+            assert (said["type"], said["matches_expected"]) == ("medical_certificate" if sick_note else None, None), text  # not confirmed, and not denied
             assert extract.choose([kind, "invoice"], pages, [text]) is None
     # the name as a title, with what else the paper prints, names it as before
     assert doctypes.hits("driver_card", PAPERS["driver_card"]) >= 3 and doctypes.hits("certificate", PAPERS["certificate"]) >= 3
