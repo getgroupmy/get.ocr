@@ -70,6 +70,20 @@ _A_DAY = (r"(?:\d{1,4}\s*[/.\-]\s*\d{1,2}\s*[/.\-]\s*(?:\d{4}|\d{2})|(?<!\d)\d{1
 _WHEN = re.compile(r"(?:(?:mon|tue|wed|thu|fri|sat|sun|isn|sel|rab|kha|jum|sab|ahd)[a-z]{0,6}\b[,.]?\s*)?(?:(?P<d1>" + _A_DAY + r")(?:[\s,]+(?P<t1>"
                    + _TIME + r"))?|(?P<t2>" + _TIME + r")(?:[\s,]+(?P<d2>" + _A_DAY + r"))?)$", re.I)
 
+# what a slip prints with a dot that is no amount of money: a date ("24.11.2026", with its time or not) and a
+# time that is labelled or says AM or PM ("Time: 12.30", "1.05PM"). A bare "12.30" may be a price, and is kept.
+# A date's two separators are the same: "2-8.50" and "3/12.50" are a quantity and a price, no date.
+_SAME_DAY = (r"(?:\d{1,4}\s*(?P<sep>[/.\-])\s*\d{1,2}\s*(?P=sep)\s*(?:\d{4}|\d{2})|(?<!\d)\d{1,2}[\s/.\-]*" + _MONTH
+             + r"\.?,?[\s/.\-]*(?:\d{4}|\d{2})(?![\d:]|\.\d))")
+_NOT_MONEY = re.compile(r"(?<![\d.,])(?:" + _SAME_DAY + r")(?![.,]?\d)(?:[\s,]+" + _TIME + r")?|\b" + _TIME_WORD + r"\b\s*[:#]?\s*"
+                        + _TIME + r"|(?<![\d.,])\d{1,2}[:.]\d{2}(?:[:.]\d{2})?\s*[AP]\.?M\b\.?", re.I)
+
+
+def priced(text: str) -> bool:
+    """Whether a text prints an amount of money ("12.50"), the dots of its dates and times not taken for one."""
+    return bool(_PRICE.search(_NOT_MONEY.sub(" ", text)))
+
+
 # --- the list ------------------------------------------------------------------------------------
 # the words of the row that heads the list, by what stands under each
 _HEAD = {**dict.fromkeys(("qty", "quantity", "kuantiti", "kty", "bil", "kuan"), "quantity"),
@@ -204,7 +218,7 @@ def parse(pages: list) -> Optional[dict]:
         return None
     page = printed[0]
     text = "\n".join(ln["text"] for ln in page["lines"])
-    if len(page["lines"]) > 150 or _PRICE.search(text) or _MONEY.search(text):
+    if len(page["lines"]) > 150 or priced(text) or _MONEY.search(text):
         return None
     return _read(page)
 

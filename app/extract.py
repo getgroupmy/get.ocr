@@ -178,7 +178,7 @@ def guess_type(text: str, sure: bool = False) -> str:
     if _BANK_STRONG.search(text) or (dt not in _BALANCE_KINDS and marks >= 2):
         return "bank_statement"
     # an order list names a table or how it is served, and prints no prices, nor a word that only a bill prints
-    if len(set(m.lower() for m in _ORDER_WORDS.findall(text))) >= 2 and not _PRICE.search(text) and not orders._MONEY.search(text):
+    if len(set(m.lower() for m in _ORDER_WORDS.findall(text))) >= 2 and not orders.priced(text) and not orders._MONEY.search(text):
         return "order"
     if len(set(m.lower() for m in _PAYSLIP_WORDS.findall(text))) >= 3:
         return "payslip"
@@ -907,7 +907,8 @@ def _upside_down(pages: list[dict]) -> list[dict]:
 _SALES = (("credit_note", r"credit\s*note|nota\s*kredit"), ("debit_note", r"debit\s*note|nota\s*debit"),
           ("delivery_order", r"delivery\s*order|pesanan\s*penghantaran"), ("purchase_order", r"purchase\s*order|pesanan\s*belian"),
           ("quotation", r"quotation|sebut\s*harga"), ("invoice", r"invoice|invois"), ("receipt", r"receipt|resit"),
-          ("payslip", r"pay\s*slip|slip\s*gaji|salary\s*slip|penyata\s*gaji"), ("order", r"order\s*(?:list|check|slip)|kitchen\s*order|senarai\s*pesanan"))
+          ("payslip", r"pay\s*slip|slip\s*gaji|salary\s*slip|penyata\s*gaji"), ("order", r"order\s*(?:list|check|slip|chit|ticket)|kitchen\s*(?:order|copy|slip)|captain'?s?\s*order|k\.?o\.?t|"
+                     r"senarai\s*pesanan|pesanan\s*dapur"))
 # a sales paper's own number, as a label with its value: "Invoice No: INV-17", "No. Resit : 0042"
 _OWN_NUMBER = re.compile(r"^(?:tax\s+)?(?P<en>invoice|receipt|quotation|credit\s*note|debit\s*note|delivery\s*order|purchase\s*order)"
                          r"\s*(?:no|number|num|#)\b\.?|^no\.?\s*(?P<ms>invois|resit|sebut\s*harga)\b", re.I)
@@ -947,7 +948,7 @@ def _titled(text: str) -> Optional[str]:
             continue
         m = _SALE_TITLE.search(piece)  # "INVOIS CUKAI / TAX INVOICE" holds its title twice: the first names it
         if m and all(w in _TITLE_WORDS for w in re.findall(r"[a-z]+", _SALE_TITLE.sub(" ", piece).lower())) \
-                and not (m.lastgroup == "order" and (_PRICE.search(text) or orders._MONEY.search(text))):  # with prices it is a bill
+                and not (m.lastgroup == "order" and (orders.priced(text) or orders._MONEY.search(text))):  # with prices it is a bill
             return m.lastgroup
         m = _STATEMENT_TITLE.search(piece)
         if m and all(w in _STATEMENT_WORDS for w in words) and _A_BANK.search("\n".join(top[:15])):
@@ -1319,7 +1320,9 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         if kind in FORMS:
             form, read_from = _by_form(kind, pages, looked, turned)
         elif kind is None:
-            kind = _guess_pack(texts)
+            # an order list's heading names it as it does for identify, before the looser guess by words
+            heading = next((h for h in map(_titled, texts[:3]) if h), None)
+            kind = "order" if heading == "order" else _guess_pack(texts)
             # the words point at a form whose own test said the pages are not it; where no test could
             # look (no lines with their places at all), the words stand
             if kind in FORMS and kind not in MODEL_TOO and any(p.get("lines") for p in looked):
