@@ -12,7 +12,8 @@ replaced (Perakuan Pendaftaran Kenderaan). Only the older card prints the seats 
 office's part at its foot, a financier's claim on the vehicle.
 
 A label's word counts as a label only where the form puts one (see `_labels`): names and addresses
-hold the same words. A page whose values break their own shape is given up, not answered."""
+hold the same words. A value that breaks its own shape is given up and the rest of the page read; a
+page with several such values (read in the wrong order) is given up, not answered."""
 from __future__ import annotations
 
 import difflib
@@ -26,7 +27,14 @@ from . import engine, headings
 TITLE = re.compile(r"sijil\s*pemilikan\s*kenderaan|perakuan\s*pendaftaran\s*kenderaan|vehicle\s*ownership\s*certificate", re.I)
 # the older card's column of weights at the right (B.D.M/B.G.K, B.T.T., B.G.1 ... B.G.12): labels with nothing to read,
 # also where the number beside one was read into its line ("Berat Kerb 1040 KG")
-_WEIGHTS = re.compile(r"[B8]\s?\.?\s?[DGT]\s?\.?\s?[\dMTKGB./ ]*[:\-– ]*|berat\s*kerb[:\-– ]*(?:\d[\d,.]*\s*(?:kg)?\.?)?", re.I)
+_WEIGHTS = re.compile(r"\.?[B8]\s?\.?\s?[DGT]\s?\.?\s?[\dMTKGB./ ]*[:\-– ]*|berat\s*kerb[:\-– ]*(?:\d[\d,.]*\s*(?:kg)?\.?)?", re.I)
+# such a label read into the value beside it on its row ("PETROL .B.T.9", "PETROL Berat Kerb"): cut off the value
+_WEIGHTS_TAIL = re.compile(r"\s+(?:\.?[B8]\s?\.\s?[A-Z]\s?\.\s?[A-Z0-9]{1,2}\.?(?=[\s:/\-]|$)|(?:berat\s+)?kerb\b).*$", re.I)
+# a chassis and an engine number on one line, set apart by a stroke ("PM2B301S009912345 / 1NR7654"): what the line holds
+# after the label's last word; the label before it may be cut short, misread or run into it ("/ No. Enjln :")
+_PAIR = re.compile(r"(?:^|(?<=[\s:]))(?P<a>[A-Z0-9][A-Z0-9\-]{5,19})\s*/\s*(?P<b>[A-Z0-9][A-Z0-9\-]{3,19})$", re.I)
+# a maker's name and its model on one line, set apart by a stroke with a space beside it ("PERODUA / MYVI 1.5 AV")
+_MAKE_MODEL = re.compile(r"(?P<a>[A-Z][A-Z .&\-]{1,24}?)(?:\s+/\s*|\s*/\s+)(?P<b>\S.*)$", re.I)
 # a weight as the card prints it beside such a label: "1040", "1,040 KG"
 _WEIGHT = re.compile(r"(?:\d{3,6}|\d{1,3}[,.]\d{3})\s*(?:kg)?\.?", re.I)
 # a line that is the document's own heading: insurance schedules print "No. Perakuan Pendaftaran Kenderaan" as a label
@@ -68,7 +76,7 @@ LABELS = [
 # every label is held to a word's edge: the letters of "No ID" stand in ARNOLD, of "Warna" in SWARNA, of "Buatan" in PEMBUATAN
 _LABEL = re.compile("|".join(f"(?P<l{n}>(?<![A-Za-z0-9])(?:{p})(?![A-Za-z]))" for n, (p, _) in enumerate(LABELS)), re.I)
 _EMPTY = re.compile(r"^[\s:.\-–—_]*$")
-FIELDS = ("plate_number", "owner_id_number", "owner_name", "owner_address", "chassis_number", "engine_number", "make",
+FIELDS = ("plate_number", "owner_id_number", "owner_id_type", "owner_name", "owner_address", "chassis_number", "engine_number", "make",
           "model", "engine_capacity_cc", "fuel_type", "origin_status", "usage_class", "body_type", "year_made",
           "registration_date", "weights", "registration_conditions", "certificate_serial", "print_date", "colour",
           "owner_status", "seating_capacity", "ownership_claim")
@@ -92,12 +100,12 @@ _CLAIM_WORDS = "hakmilikdituntut"  # the same words as letters, for a line on wh
 # where the claim's name ends: at its number's label ("NO SIRI", also with a letter misread: "NO 5IRI", "NO SIR1"), or at
 # the number itself where the label was not read (four digits in a row; a company's number in brackets is of the name)
 _CLAIM_NUMBER = re.compile(r"\bn[o0]\.?\s*siri\b|\bn[o0]\.?\s*[a-z0-9]{3,5}\b\s*[:.]?\s*(?=[a-z0-9/\-]*\d{4})"
-                           r"|(?<![(\w])(?=[a-z0-9/\-]*\d{4}[a-z0-9/\-]*(?:\s|$))", re.I)
+                           r"|(?<![(\w])(?=[a-z0-9/\-]{8,}(?:\s|$))(?=[a-z0-9/\-]*\d{4})|(?<![(\w\-])\d{5,7}\s*$", re.I)
 # a cancellation stamp's words, standing as a word or run into the name they were stamped over ("BATAL MELALUI
 # SISTEM FIS", "DIBATALKAN: <number>"); the letters alone would also be found in a name ("SAHABAT ALAM")
 _CANCELLED = re.compile(r"\b(?:DI)?BATAL|DIBATALKAN|BATAL\s*(?:MELALUI|TUNTUTAN)|SISTEM\s*FIS", re.I)
 # the same words with a letter misread (I as 1 or l, B as 8, L as I): two of the four are the stamp, one alone is a word
-_STAMP_WORDS = tuple(re.compile(w, re.I) for w in (r"\b[B8]ATA[LI1]\b|BATAL", r"MELALU[I1L]", r"S[I1L]STEM", r"\bF[I1L]S\b"))
+_STAMP_WORDS = tuple(re.compile(w, re.I) for w in (r"\b(?:D[I1L])?[B8]ATA[LI1](?:KAN)?\b|(?<![A-Z])BATAL(?=MELALUI|TUNTUTAN|[^A-Z]|$)", r"MELALU[I1L]", r"S[I1L]STEM", r"\bF[I1L]S\b"))
 _CANCELLED_MISREAD = re.compile(r"D[I1L][B8]ATA[LI1]KAN", re.I)
 _WITHDRAWN = re.compile(r"batalmelalui|sistemfis|bataltuntutan|tuntutan(?:hakmilik)?dibatal")  # a claim's, wherever it lies
 _OVER_NAME = re.compile(r"batal\w?kan|batalmelalui|sistemfis|bataltuntutan")  # the stamp read into the name's letters, one misread
@@ -113,6 +121,16 @@ _BRACKETED = re.compile(r"[\[({][A-Z]{3}[\])}]")
 _KIND = re.compile(r"\W?[A-Z]{3}\W?")  # the owner's kind under the owner's number: [MAL], [SKT]
 _OWNER = re.compile(r"\W*na[mn][ae]\s*(?:\w+\s*berdaftar|pem\w{3,6}\b)", re.I)  # the owner's label where it starts a line
 _OWNERS_NUMBER = re.compile(r"[0-9A-Z][0-9A-Z\-]{5,13}")
+# the owner's kind as the older card tags it: a person (warganegara Malaysia) or a company (syarikat)
+_KINDS = {"MAL": "person", "SKT": "company"}
+# a company's registration number: the older one with its check letter ("123456-X", "AS0012345-H"); the twelve digits
+# SSM gives since 2019 start with the year and the entity's code ("201901000005")
+_COMPANY_NUMBER = re.compile(r"(?:[A-Z]{2,3})?\d{1,7}-[A-Z]")
+_COMPANY_NUMBER_BARE = re.compile(r"(?:[A-Z]{2,3})?\d{1,7}[A-Z]")  # its stroke not read: a company's only beside a company's name
+_SSM_NUMBER = re.compile(r"(?:19|20)\d{2}0[1-6]\d{6}")
+# a name that is a company's, not a person's
+_COMPANY_NAME = re.compile(r"\b(?:SDN\.?\s*BHD|BHD|BERHAD|PLT|LTD|LIMITED|ENTERPRISE|TRADING|CORPORATION|CORP|HOLDINGS|"
+                           r"RESOURCES|INDUSTRIES|SERVICES|KOPERASI|SYARIKAT|COMPANY|AGENCY|TRAVEL|TRANSPORT|MOTOR)\b", re.I)
 # what the form prints under its heading: three of these make it the form, not a paper that names it
 _FORM = (r"na[mn][ae]\s*\w+\s*berdaftar|na[mn][ae]\s*pem\w{3,6}\b", r"c[h]?as+is", r"n[oö0]\.?\s*enjin|/\s*(?:n[oö0]\.?\s*)?enjin",
          r"buatan", r"nama\s*model", r"keupayaan", r"bahan\s*bakar", r"kelas\s*kegunaan", r"jenis\s*badan",
@@ -260,22 +278,63 @@ def _level(a: dict, b: dict) -> bool:
     return abs(_middle(a) - _middle(b)) < 0.5 * max(_bottom(a) - headings.top(a), _bottom(b) - headings.top(b))
 
 
-def _out_of_shape(fields: dict) -> bool:
-    """Whether what was taken breaks a value's own shape: an owner's number of more than 14
-    characters (a company's old number in brackets after it not counted), an engine or a chassis
-    number of more than 20, a chassis number with no digit (the maker's serial ends it), a fuel that
-    holds a digit. A screen that sets labels and values in two
-    columns is read row by row, and then answers two values glued into one, or a value under its
-    neighbour's label; read upside down (the caller tries that when the upright reading gives
-    nothing), the owner's name comes under the chassis's label. Only these four values are held to a
-    shape: a page with one odd value elsewhere is still read."""
+def _out_of_shape(fields: dict) -> list:
+    """The values taken that break their own shape: an owner's number of more than 14 characters (a
+    company's old number in brackets after it not counted), an engine or a chassis number of more
+    than 20, a chassis number with no digit (the maker's serial ends it), a fuel that holds a digit
+    (a biodiesel's grade, "B10", aside), a name that holds a number, a year or an engine size with
+    no digit. One such value is a misread or two values glued: it is given up and the rest of the page
+    is read (`parse`). Two or more are what a screen that sets labels and values in two columns gives
+    when read row by row (values glued, or each under its neighbour's label), or a page read upside
+    down (the owner's name under the chassis's label): then the page is given up."""
+    bad = []
     chassis = fields["chassis_number"] or ""
     # a company's number is printed with its old number in brackets after it ("201901000005 (1312525-A)"), which is
     # still one value
-    owner = re.sub(r"\s*\(\d{1,7}-?[A-Z]\)$", "", fields["owner_id_number"] or "")
-    return len(owner) > 14 or len(fields["engine_number"] or "") > 20 \
-        or len(chassis) > 20 or bool(chassis and not any(ch.isdigit() for ch in chassis)) \
-        or any(ch.isdigit() for ch in fields["fuel_type"] or "")
+    owner = re.sub(r"\s*[(/]\s*(?:\d{12}|\d{1,7}-?[A-Z])\)?$", "", fields["owner_id_number"] or "")
+    if len(owner) > 14:
+        bad.append("owner_id_number")
+    if len(fields["engine_number"] or "") > 20:
+        bad.append("engine_number")
+    if len(chassis) > 20 or (chassis and not any(ch.isdigit() for ch in chassis)):
+        bad.append("chassis_number")
+    if re.search(r"\d", re.sub(r"\bB\d{1,2}\b", "", fields["fuel_type"] or "")):
+        bad.append("fuel_type")
+    if len(re.findall(r"\d", fields["owner_name"] or "")) >= 6:
+        bad.append("owner_name")
+    bad += [name for name in ("year_made", "engine_capacity_cc") if fields[name] and not re.search(r"\d", fields[name])]
+    return bad
+
+
+def _mykad(digits: str) -> bool:
+    """Twelve digits that are an identity card's: the holder's birth date first (YYMMDD)."""
+    return bool(re.fullmatch(r"\d{12}", digits)) and 1 <= int(digits[2:4]) <= 12 and 1 <= int(digits[4:6]) <= 31
+
+
+def owner_id_type(number: Optional[str], name: Optional[str], tag: Optional[str] = None) -> Optional[str]:
+    """Whether the owner is a person or a company: "person", "company", or None where that is not
+    known. The older card's tag under the owner's number says so ([MAL] a person, [SKT] a company);
+    else the number's shape: a company's registration number with its check letter, or SSM's twelve
+    digits beside a company's name, is a company's; twelve digits of a birth date, beside a name that
+    is not a company's, are an identity card's."""
+    if tag in _KINDS:
+        return _KINDS[tag]
+    number = re.sub(r"\s", "", number or "").upper()  # the stroke of a company's "123456-X" is kept: it is what says so
+    if not number:
+        return None
+    company_name = bool(_COMPANY_NAME.search(name or ""))
+    # a company's number may carry its other number in brackets or after a stroke: "201901000005(1312525-A)"
+    parts = [p for p in re.split(r"[()/]", number) if p]
+    if len(parts) > 1:
+        return "company" if any(_COMPANY_NUMBER.fullmatch(p) or _SSM_NUMBER.fullmatch(p) for p in parts) else None
+    if _COMPANY_NUMBER.fullmatch(number) or (_COMPANY_NUMBER_BARE.fullmatch(number) and company_name):
+        return "company"
+    digits = number.replace("-", "")
+    if _SSM_NUMBER.fullmatch(digits) and company_name:
+        return "company"
+    if _mykad(digits) and not company_name:
+        return "person"
+    return None
 
 
 def parse(pages: list[dict]) -> Optional[dict]:
@@ -290,9 +349,9 @@ def parse(pages: list[dict]) -> Optional[dict]:
         if not is_certificate(lines) and (not any(_is_heading(ln["text"]) for ln in lines) or _printed(lines, _OTHER)):
             continue
         old_card, laid = _is_old_card(lines), page.get("laid") or []
-        fields, sure, cancelled = _page(lines, page.get("width") or 0, laid, old_card)
-        # glued or swapped values are worse than none: the page is left to the model
-        if _out_of_shape(fields) or not (fields.get("plate_number") or sum(1 for v in fields.values() if v) >= 4):
+        fields, sure, cancelled, swapped = _page(lines, page.get("width") or 0, laid, old_card)
+        # several values out of their shape are a page read in the wrong order (`_out_of_shape`): left to the model
+        if swapped or not (fields.get("plate_number") or sum(1 for v in fields.values() if v) >= 4):
             continue
         extra: dict = {}
         # a page read by the older card's rules for want of a heading is not known to be the card: only one that shows
@@ -415,7 +474,13 @@ def _claim(lines: list[dict], laid: list) -> tuple:
         if nearest is line and abs(under) <= _breadth(line):
             across = True
         # an entry of its own under the last claim, in the page's own print, that says a claim is withdrawn
-        elif under > 0 and id(st) in own and _short_capitals(st["text"], 10) and _says_withdrawn(st["text"]):
+        # (or a stamp below the last claim, wherever it lies: it cannot be of an earlier one)
+        elif under > 0 and (id(st) in own or nearest is line) and _short_capitals(st["text"], 10) and _says_withdrawn(st["text"]):
+            across = True
+        # a stamp struck a little high over the only claim, leaning so that its box reaches into the claim's row: there is
+        # no other claim above for it to withdraw
+        elif len(claims) == 1 and -2 * _breadth(line) <= under < 0 and _bottom(st) > headings.top(line) \
+                and _short_capitals(st["text"], 10) and _says_withdrawn(st["text"]):
             across = True
     cancelled = stamped or across
     return (line, None if cancelled else name), cancelled
@@ -487,9 +552,60 @@ def _labels(row: list[dict]) -> tuple:
         waiting = before is not None and _value(text[before.end():m.start()]) is None
         beside_plate = before is not None and LABELS[int(m.lastgroup[1:])][1] == "owner_id_number" \
             and LABELS[int(before.lastgroup[1:])][1] == "plate_number"
-        if re.match(r"\s*[:;]", text[m.end():]) or alone or beside_plate or (first and not waiting):
+        # a label printed in small letters after a label that has its value: its colon may be lost, and values are capitals
+        # (a value in small letters, "12 Jalan Warna 3", holds the label's word as a word of its own)
+        lettered = bool(re.search(r"[a-z]", m.group(0))) and before is not None and not waiting \
+            and not re.search(r"[a-z]", text[before.end():m.start()])
+        if re.match(r"\s*[:;]", text[m.end():]) or alone or beside_plate or (first and not waiting) or lettered:
             kept.append(m)
     return text, kept
+
+
+def _numbers(value: str, loose: bool = False) -> Optional[tuple]:
+    """A chassis and an engine number printed on one line, "A / B" (the chassis first), or None. What
+    stands before them is the end of a label that was cut short or misread ("/ No. Enjln :"), so it
+    must start with the label's stroke or end at its colon; with `loose` (a line on which no label was
+    read at all) it may be any label's words starting with "No". The chassis holds letters and digits
+    (a maker's serial), the engine a digit: an owner's number "1312525-A / 201901000005" is neither."""
+    m = _PAIR.search(value.strip())
+    if not m:
+        return None
+    a, b = m.group("a"), m.group("b")
+    head = value.strip()[:m.start()].strip()
+    if head and not (head.startswith("/") or head.endswith((":", ";")) or (loose and re.match(r"\W*n[o0]\b", head, re.I))):
+        return None
+    if len(re.findall(r"[A-Z]", a, re.I)) < 2 or len(re.findall(r"\d", a)) < 3 or not re.search(r"\d", b):
+        return None
+    return a, b
+
+
+def _make_model(value: str) -> Optional[tuple]:
+    """A maker's name and its model on one line, "PERODUA / MYVI 1.5 AV", behind what is left of a
+    label cut short at its stroke ("/ Nama Model : "); None where the line is no such pair."""
+    value = value.strip()
+    if value.startswith("/"):
+        if ":" not in value:
+            return None
+        value = value.split(":", 1)[1].strip()
+    m = _MAKE_MODEL.fullmatch(value)
+    return (m.group("a").strip(), m.group("b").strip()) if m else None
+
+
+def _two(target: tuple, value: str) -> tuple:
+    """The two values of a line under a label that names two, set apart by a stroke."""
+    if target == ("chassis_number", "engine_number") and _numbers(value):
+        return _numbers(value)
+    if target == ("make", "model") and _make_model(value):
+        return _make_model(value)
+    return tuple((p.strip() or None) for p in value.split("/", 1)) + (None,)
+
+
+def _put(fields: dict, sure: dict, target: tuple, parts: tuple, row: list) -> None:
+    low = min((ln.get("confidence") or 1.0) for ln in row)
+    for name, part in zip(target, parts):
+        part = _value(part or "")
+        if part and fields[name] is None:
+            fields[name], sure[name] = part, low
 
 
 def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card: Optional[bool] = None):  # noqa: ANN202
@@ -499,6 +615,7 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
     old_card = _is_old_card(lines) if old_card is None else old_card
     claim, cancelled = _claim(lines, laid or []) if old_card else (None, None)
     foot: set = set()  # the lines the vehicle's part ends at: the office's part, a claim in it, the notes
+    tag = None  # the older card's tag of the owner's kind under the owner's number
     if old_card:
         ends = [ln for ln in lines if headings.is_title(ln["text"], _FOOT) or _claim_words(ln["text"]) is not None]
         foot = {id(ln) for ln in ends}
@@ -507,10 +624,20 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
         weights = [ln for ln in right if _WEIGHTS.fullmatch(ln["text"].strip())]
         gone = {id(ln) for ln in weights}
         # the owner's number stands at the right of the name, above its kind in brackets: [MAL], [SKT]
-        number = _owners_number(lines, right, min((headings.top(ln) for ln in ends), default=None))
+        office = min((headings.top(ln) for ln in ends), default=None)
+        number = _owners_number(lines, right, office)
         if number is not None:
             fields["owner_id_number"], sure["owner_id_number"] = number["text"].strip(), number.get("confidence") or 1.0
             gone.add(id(number))
+        # the owner's kind under the number ([MAL], [SKT]): the one under the number, else the only one the card shows
+        tags = [ln for ln in lines if _KIND.fullmatch(ln["text"].strip()) and re.sub(r"\W", "", ln["text"]) in _KINDS
+                and (id(ln) in at_right or re.search(r"[\[\](){}]", ln["text"])) and (office is None or headings.top(ln) < office)]
+        if number is not None and tags:
+            under = [ln for ln in tags if _middle(ln) > _middle(number)]
+            tags = [min(under or tags, key=lambda ln: abs(_middle(ln) - _middle(number)))]
+        kinds = {re.sub(r"\W", "", ln["text"]) for ln in tags}
+        if len(kinds) == 1:
+            tag = (kinds.pop(), tags[0].get("confidence") or 1.0)
         # a weight beside its label is no value of the left column: left in, it joins the row it is level with
         gone |= {id(ln) for ln in right if _WEIGHT.fullmatch(ln["text"].strip())
                  and any(_level(ln, w) and _left(ln) > _left(w) for w in weights)}
@@ -542,9 +669,25 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
             value = _value(text)
             if value is None:
                 continue
-            if isinstance(pending, str) and fields[pending] is None and pending not in ("weights", "registration_conditions"):
-                fields[pending], sure[pending] = value, min((ln.get("confidence") or 1.0) for ln in row)
+            # what stands under the chassis's or the engine's label may be the rest of the label ("No. Enjin", "/ No. Enjía"),
+            # its digits on the next line: no number yet
+            open_ = [n for n in ("chassis_number", "engine_number") if fields[n] is None or not re.search(r"\d", fields[n])]
+            pair = _numbers(value, loose=True) if len(open_) == 2 else None
+            if pair:
+                for n in open_:
+                    fields[n] = None
+            if isinstance(pending, str) and fields[pending] is None and pending not in ("weights", "registration_conditions") \
+                    and not (pair and pending not in ("chassis_number", "engine_number")):
+                if pending in ("chassis_number", "engine_number") and pair:
+                    _put(fields, sure, ("chassis_number", "engine_number"), pair, row)
+                else:
+                    fields[pending], sure[pending] = value, min((ln.get("confidence") or 1.0) for ln in row)
                 pending = None  # the value stood a little lower than its label
+            elif isinstance(pending, tuple):  # two values under a label that names both: "Buatan / Nama Model" over "A / B"
+                _put(fields, sure, pending, _two(pending, value), row)
+                pending = None
+            elif pair:  # a chassis and an engine number behind a label not read, or misread
+                _put(fields, sure, ("chassis_number", "engine_number"), pair, row)
             elif fields["owner_id_number"] is None and re.fullmatch(r"\d{12}", value.replace(" ", "")):
                 fields["owner_id_number"] = value.replace(" ", "")  # twelve digits whose label "No. ID" was not read
             elif last == "registration_conditions":
@@ -573,10 +716,12 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
             if target == "certificate_serial" and old_card and _says_withdrawn(text):
                 continue  # the number of an entry that withdraws a claim, its heading above it not read
             if isinstance(target, tuple):  # two values on the line, set apart by a stroke
-                parts = [p.strip() or None for p in value.split("/", 1)] + [None]
-                for name, part in zip(target, parts):
-                    if part and fields[name] is None:
-                        fields[name], sure[name] = part, low
+                _put(fields, sure, target, _two(target, value), row)
+            elif target in ("chassis_number", "engine_number") and _numbers(value):
+                # "No. Chasis No. Enjin : A / B", the label's stroke or one of its words not read: the chassis first
+                _put(fields, sure, ("chassis_number", "engine_number"), _numbers(value), row)
+            elif target in ("make", "model") and fields["make" if target == "model" else "model"] is None and _make_model(value):
+                _put(fields, sure, ("make", "model"), _make_model(value), row)
             elif target == "owner_name" and fields["owner_name"]:
                 fields["owner_name"] += " " + value  # the rest of a long name, on the label's second line
             elif target == "weights" and fields["weights"]:
@@ -589,6 +734,9 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
         fields["registration_conditions"] = "\n".join(conditions)
     if claim is not None and claim[1]:
         fields["ownership_claim"], sure["ownership_claim"] = claim[1], claim[0].get("confidence") or 1.0
+    for name in FIELDS:  # a weight's label at the right read into a value on its row: "PETROL .B.T.9"
+        if fields[name] and name not in ("owner_name", "owner_address", "weights", "registration_conditions"):
+            fields[name] = _WEIGHTS_TAIL.sub("", fields[name]).strip() or None
     for name in ("engine_capacity_cc", "year_made"):  # "1597 S.P" is 1597
         m = re.match(r"\d{2,5}", fields[name] or "")
         fields[name] = m.group(0) if m else fields[name]
@@ -601,4 +749,12 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
     for name in ("plate_number", "chassis_number", "engine_number", "owner_id_number"):
         if fields[name]:
             fields[name] = re.sub(r"[\s\-]" if name == "plate_number" else r"\s", "", fields[name]).upper()
-    return fields, sure, cancelled
+    # a value out of its own shape is given up, the rest of the page kept; several are a page read in the wrong order
+    bad = _out_of_shape(fields)
+    for name in bad:
+        fields[name] = None
+        sure.pop(name, None)
+    fields["owner_id_type"] = owner_id_type(fields["owner_id_number"], fields["owner_name"], tag[0] if tag else None)
+    if fields["owner_id_type"]:
+        sure["owner_id_type"] = tag[1] if tag else sure.get("owner_id_number", 1.0)
+    return fields, sure, cancelled, len(bad) > 1

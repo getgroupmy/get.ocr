@@ -56,15 +56,18 @@ DOCS: dict[str, dict] = {
     "vehicle_registration": _doc(
         "Vehicle registration card (VOC, geran)", "a vehicle ownership or registration certificate",
         "plate_number, chassis_number, engine_number, make, model, year_made:n, engine_capacity_cc:n, fuel_type, colour, "
-        "owner_name, owner_id_number, owner_address, registration_date:d, ownership_claim, origin_status, usage_class, "
-        "body_type, weights, registration_conditions, certificate_serial, print_date:d, owner_status, seating_capacity:n",
+        "owner_name, owner_id_number, owner_id_type, owner_address, registration_date:d, ownership_claim, origin_status, "
+        "usage_class, body_type, weights, registration_conditions, certificate_serial, print_date:d, owner_status, seating_capacity:n",
         checks=(("format", "chassis_number", "chassis_number", r"[A-Z0-9]{8,17}", "8 to 17 letters and digits"),),
         words=r"sijil\s*pemilikan\s*kenderaan|vehicle ownership certificate|no\.? ?ch?asis|no\.? ?enjin|chassis no|engine no|"
               r"keupayaan ?enjin|hak milik|kelas ?kegunaan|tarikh ?pendaftaran|bahan ?bakar",
         hints="ownership_claim is the bank or financier with a claim on the vehicle, when one is printed. origin_status is "
               "Status Asal, usage_class is Kelas Kegunaan, body_type is Jenis Badan, weights is B.D.M/B.G.K/BTM as printed, "
               "certificate_serial is the certificate's own number at the top right. seating_capacity is the number of "
-              "seats, where the paper prints it (the registration card before today's certificate does)."),
+              "seats, where the paper prints it (the registration card before today's certificate does). owner_id_type is "
+              "\"person\" or \"company\": the older card tags the owner's number [MAL] for a person and [SKT] for a "
+              "company; a 12-digit identity card number is a person's, a company registration number (123456-X, "
+              "AS0012345-H, or SSM's 12 digits beside a company's name) a company's; null when not shown."),
     "road_tax": _doc(
         "Road tax (motor vehicle licence)", "a road tax disc or motor vehicle licence receipt",
         "plate_number, owner_name, receipt_number, period_start:d, expiry_date:d, amount:n, currency, "

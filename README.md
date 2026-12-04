@@ -721,7 +721,10 @@ labels.** It is a form with a label at the left and the value at the right, so e
 each value, and the later one that puts two on a line (`No. Chasis/No. Enjin`, `Buatan/Nama
 Model`, `Jenis Badan/Tahun Dibuat`). A photo lying on its side is turned upright first. Besides
 the fields above it gives `origin_status`, `usage_class`, `body_type`, `weights`,
-`registration_conditions`, `certificate_serial` and `print_date`. The letter O and the digit 0
+`registration_conditions`, `certificate_serial` and `print_date`. `owner_id_type` says whose the owner's number is:
+`"person"` where the older card tags it `[MAL]` or it is a 12-digit MyKad number, `"company"` where
+the card tags it `[SKT]` or it is a company's registration number (`123456-X`, `AS0012345-H`, or
+SSM's 12 digits such as `201901000005` beside a company's name), and `null` when that is not known. The letter O and the digit 0
 look alike in the certificate's dot print: check an engine or chassis number that could hold
 either. Any other registration document goes to the model as before.
 
