@@ -91,6 +91,7 @@ _FORM = (r"na[mn][ae]\s*\w+\s*berdaftar|na[mn][ae]\s*pem\w{3,6}\b", r"c[h]?as+is
          r"buatan", r"nama\s*model", r"keupayaan", r"bahan\s*bakar", r"kelas\s*kegunaan", r"jenis\s*badan",
          r"tarikh\s*pendaftaran", r"status\s*(?:asal|pemunya)", r"n[oö0]\.?\s*pendaftaran")
 _INSURER = re.compile(r"insur|takaful|premium|polis[iy]\b|schedule|jadual|cover\s*note", re.I)
+_ABOUT_IT = re.compile(r"\W*(?:borang\s*)?(?:permohonan|senarai\s*semak|application|checklist)\b", re.I)
 
 
 def is_certificate(lines: list[dict]) -> bool:
@@ -100,6 +101,10 @@ def is_certificate(lines: list[dict]) -> bool:
     the vehicle's papers or carry a label or two of them; they are not the form."""
     heads, below = headings.under(lines, TITLES)
     if not heads:
+        return False
+    first = min(headings.top(h) for h in heads)
+    # a form ABOUT the certificate prints its name too, under its own heading: an application to transfer it, a checklist
+    if any(headings.top(ln) < first and len(ln["text"].split()) <= 8 and _ABOUT_IT.match(ln["text"]) for ln in lines):
         return False
     whole = " ".join(ln["text"] for ln in lines)
     if len({m.lower() for m in _INSURER.findall(whole)}) >= 2:  # a schedule prints the card's name as a label

@@ -17,7 +17,7 @@ import re
 from datetime import date
 from typing import Callable, Optional
 
-from . import engine
+from . import engine, headings
 
 _KNOWN = re.compile(r"insur|takaful|assurance", re.I)
 _SCHEDULE = re.compile(r"schedule|jadual|cover\s*note|nota\s*perlindungan|certificate\s*of\s*insurance|sijil\s*insurans|"
@@ -211,8 +211,14 @@ def _box(line: dict) -> tuple:
 # a paper about a motor policy that is not the policy itself
 _NOT_THE_POLICY = re.compile(r"claim\s*form|borang\s*tuntutan|notification\s*of\s*claim|renewal\s*notice|notis\s*pembaharuan|"
                              r"proposal\s*form|borang\s*cadangan|quotation|sebut\s*harga", re.I)
-_PAPER = re.compile(r"schedule|jadual|cover\s*note|nota\s*perlindungan|certificate\s*of\s*(?:insurance|takaful)|"
-                    r"sijil\s*(?:insurans|takaful)|confirmation\s*of\s*purchase|polis[iy]\b|policy", re.I)
+# the paper's own name, which a schedule, a certificate or a cover note prints as a title
+_NAME = re.compile(r"schedule|jadual|cover\s*note|nota\s*perlindungan|certificate\s*of\s*(?:insurance|takaful)|"
+                   r"sijil\s*(?:insurans|takaful)|confirmation\s*of\s*purchase|(?:insurance|insurans|takaful)\s*confirmation", re.I)
+_POLICY = re.compile(r"polis[iy]\b|policy", re.I)
+# another paper's own name: a page that quotes a policy and is headed as one of these is that paper, not the policy
+_OTHER_PAPER = re.compile(r"debit\s*note|credit\s*note|nota\s*(?:debit|kredit)|invoice|invois|receipt|resit|statement|penyata|"
+                          r"to\s*whom\s*it\s*may\s*concern|kepada\s*sesiapa\s*yang\s*berkenaan|"
+                          r"confirmation\s*of\s*(?:ncd|no\s*claim)|pengesahan\s*(?:ncd|diskaun)", re.I)
 # what makes it a MOTOR policy: two different ones of these
 _MOTOR = (r"\bmotor\b|kenderaan|\bvehicle", r"private\s*car|kereta|\bteksi\b|\btaxi\b|hire\s*car|motorcycle|motosikal",
           r"chassis|c[h]?asis", r"engine\s*(?:/\s*motor\s*)?n|n[o0]\.?\s*enjin|nombor\s*enjin",
@@ -234,6 +240,9 @@ def is_endorsement(lines: list[dict]) -> bool:
         words = re.findall(r"[a-z]+", text.lower())
         # a heading stands near the top and is more than the one word: "THE ENDORSEMENT", "ENDORSEMENT 2".
         # The word alone further down is the label of a column that lists which endorsements apply.
+        # A label is no heading: a schedule prints "Policy/Endorsement No." over its policy number.
+        if headings.is_label(text) or (re.search(r"\bn(?:o|umber)\b", text, re.I) and not any(ch.isdigit() for ch in text)):
+            continue
         if 1 <= len(words) <= 5 and any(w in ("endorsement", "endorsemen", "pengendorsan") for w in words) \
                 and all(w in _ENDORSEMENT_WORDS for w in words) and text[:1].isupper() \
                 and (len(words) >= 2 or any(ch.isdigit() for ch in text)) and _box(ln)[1] < 0.35 * foot:
@@ -241,13 +250,26 @@ def is_endorsement(lines: list[dict]) -> bool:
     return False
 
 
+def _says_what_it_is(lines: list[dict], whole: str) -> bool:
+    """Whether a page carries the name of an insurer's own paper about a policy: as a title (a short
+    line that is no label: "Cover Note No : ..." names nothing), or, on a long page, the word
+    policy alone where no line names another paper. An insurer's debit note and receipt, a
+    workshop's invoice, a letter about the no-claim discount and a lender's statement all quote a
+    policy; each says in its heading what it is."""
+    short = [ln["text"] for ln in lines if len(ln["text"].split()) <= 9 and not headings.is_label(ln["text"])]
+    if any(_NAME.search(text) for text in short):
+        return True
+    # a short page has to carry the name itself: "policy" alone stands on many a screen
+    return len(lines) >= 12 and bool(_POLICY.search(whole)) and not any(_OTHER_PAPER.search(text) for text in short)
+
+
 def is_motor(lines: list[dict]) -> bool:
     """Whether a page is a motor insurance or takaful schedule, certificate or cover note, for
     naming it: an insurer's paper of that sort that is about a vehicle. A houseowner's schedule, a
-    claim form, a renewal notice, a quotation and an endorsement are other papers."""
+    claim form, a renewal notice, a quotation, an endorsement, and a note, a receipt or a letter
+    about a policy are other papers."""
     whole = " ".join(ln["text"] for ln in lines)
-    # a short page has to say what it is (a cover note, a certificate): "policy" alone stands on many a screen
-    if len(lines) < 5 or not _KNOWN.search(whole) or not (_PAPER if len(lines) >= 12 else _CERTIFICATE).search(whole):
+    if len(lines) < 5 or not _KNOWN.search(whole) or not _says_what_it_is(lines, whole):
         return False
     if is_endorsement(lines) or any(_NOT_THE_POLICY.search(ln["text"]) and len(ln["text"].split()) <= 6 for ln in lines):
         return False

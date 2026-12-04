@@ -34,20 +34,58 @@ def _alike(a: str, b: str) -> float:
     return m.ratio() if m.quick_ratio() >= 0.8 else 0.0
 
 
+def _spans(words: list) -> list:
+    """Where each of a line's words starts and ends among the line's letters."""
+    spans, start = [], 0
+    for word in words:
+        spans.append((start, start + len(word)))
+        start += len(word)
+    return spans
+
+
+def _same_words(mine: list, title: list, at: int, size: int, least: float = 0.75) -> bool:
+    """Whether a line that is as like a title as a misreading leaves it holds the title's words and no other.
+    Being alike on the whole is not enough: "Laporan Pemeriksaan Kesihatan" is a doctor's report, and all that
+    parts it from the Puspakom report is one word of three. So at most one letter in four of a word may differ,
+    in each word of the title and in each word of the line. `mine` and `title` are the words of each; the line
+    was held against the `size` letters of the title that start `at` letters into it. A word of which fewer than
+    four letters are there to hold (its end cut off by the edge of a photo, a note such as "(VOC)") is not asked
+    about."""
+    line = "".join(mine)
+    blocks = difflib.SequenceMatcher(None, line, "".join(title)[at:at + size], autojunk=False).get_matching_blocks()
+
+    def there(spans: list, first: int, last: int, matched: list) -> bool:
+        for start, end in spans:
+            start, end = max(start, first), min(end, last)
+            if end - start >= 4 and sum(max(0, min(b, end) - max(a, start)) for a, b in matched) < least * (end - start):
+                return False
+        return True
+
+    return there(_spans(title), at, at + size, [(m.b + at, m.b + at + m.size) for m in blocks]) \
+        and there(_spans(mine), 0, len(line), [(m.a, m.a + m.size) for m in blocks])
+
+
 def is_title(text: str, titles, part: float = 0.75, alike: float = 0.85) -> bool:  # noqa: ANN001
-    """Whether a line is one of `titles` (each given as its letters only): whole, with a letter or
-    two misread, or with its start or end cut off by the edge of a photo or standing on another
-    line, as long as `part` of it is there. A label and a line that holds numbers are no title."""
+    """Whether a line is one of `titles` (each given as its words; one given as its letters only is held as a
+    single word): whole, with a letter or two misread, or with its start or end cut off by the edge of a photo
+    or standing on another line, as long as `part` of it is there. A label and a line that holds numbers are no
+    title, nor is a line in which one of the words is another word (see `_same_words`)."""
     text = text.strip()
-    k = key(text)
-    fits = [t for t in titles if part * len(t) <= len(k) <= len(t) + 3]  # most lines of a page are ruled out here
-    if not fits or _LABEL.search(text) or sum(ch.isdigit() for ch in text) > 1:
+    mine = [word for word in (key(word) for word in text.split()) if word]
+    k = "".join(mine)
+    if not k or _LABEL.search(text) or sum(ch.isdigit() for ch in text) > 1:
         return False
-    for title in fits:
-        if abs(len(k) - len(title)) <= 3 and _alike(k, title) >= alike:
-            return True
-        if any(_alike(k, piece) >= alike + 0.03 for piece in (title[:len(k) + 1], title[-len(k) - 1:])):
-            return True
+    for given in titles:
+        words = [key(word) for word in given.split()]
+        title = "".join(words)
+        if not part * len(title) <= len(k) <= len(title) + 3:  # most lines of a page are ruled out here
+            continue
+        cut = max(0, len(title) - len(k) - 1)
+        # the whole of it, then its start (the end is cut off), then its end
+        for at, size, least in ((0, len(title), alike if abs(len(k) - len(title)) <= 3 else 2.0),
+                                (0, len(k) + 1, alike + 0.03), (cut, len(title) - cut, alike + 0.03)):
+            if _alike(k, title[at:at + size]) >= least and _same_words(mine, words, at, min(size, len(title) - at)):
+                return True
     return False
 
 

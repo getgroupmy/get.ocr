@@ -19,6 +19,8 @@ import re
 from datetime import date
 from typing import Optional
 
+from . import headings
+
 TOLERANCE = 0.05
 _KINDS = {"": "string", "n": "number", "d": "date"}
 
@@ -33,10 +35,15 @@ def _fields(spec: str) -> dict:
 
 
 def _doc(label: str, what: str, fields: str, rows: Optional[tuple] = None, checks: tuple = (), words: str = "",
-         hints: str = "") -> dict:
+         hints: str = "", name: str = "") -> dict:
+    """`words`: what a paper of the kind prints; three different ones name it. `name`: what the paper calls
+    itself, for a kind whose other words are those of its subject and stand on many papers that are not it (a
+    notice to e-hailing drivers, a letter about a course): its words count only where the name stands as a
+    line of its own."""
     return {"label": label, "what": what, "fields": _fields(fields),
             "rows": (rows[0], _fields(rows[1])) if rows else None, "checks": checks,
-            "words": re.compile(words, re.I) if words else None, "hints": hints}
+            "words": re.compile(words, re.I) if words else None, "hints": hints,
+            "name": re.compile(name, re.I) if name else None}
 
 
 DOCS: dict[str, dict] = {
@@ -79,11 +86,12 @@ DOCS: dict[str, dict] = {
         "fuel_type, engine_capacity_cc:n, registration_date:d, meter_expiry_date:d, fee:n",
         words=r"puspakom|laporan pemeriksaan|inspection report|pemeriksaan kenderaan|vehicle inspection|lulus|gagal"),
     "driver_permit": _doc(
-        "E-hailing vehicle permit (EVP)", "an e-hailing vehicle permit (EVP) or a vocational driving licence (PSV)",
+        "E-hailing vehicle permit (EVP)", "an e-hailing vehicle permit (EVP): the permit of a vehicle, not a driver's "
+        "licence or card",
         "permit_type, permit_number, holder_name, id_number, plate_number, operator_name, issue_date:d, expiry_date:d, "
         "sub_permit_number, vehicle_type, seating_capacity:n, operator_registration, issuer_name",
         checks=(("order", "validity", "issue_date", "expiry_date"),),
-        words=r"e-?hailing|\bevp\b|\bpsv\b|permit kenderaan|lesen vokasional|vocational licence|\bapad\b",
+        words=r"e-?hailing|\bevp\b|permit kenderaan|\bapad\b|pemegang permit|no\.?\s*permit|permit\s*no",
         hints="operator_name is the e-hailing company the permit is tied to. issuer_name is the authority that issued "
               "the permit, as its heading names it."),
     "traffic_summons": _doc(
@@ -665,6 +673,7 @@ DOCS: dict[str, dict] = {
         "expiry_date:d",
         checks=(("order", "validity", "issue_date", "expiry_date"),),
         words=r"kad\s*pemandu|driver'?s?\s*card|\blpkp\b|\bapad\b|jenis\s*perkhidmatan|e-?hailing|\bteksi\b",
+        name=r"kad\s*pemandu|driver'?s?\s*card",
         hints="service_type is the service the card is for, as printed (e-hailing, taxi). operator_name is the e-hailing "
               "or taxi company the driver works with; issuer_name is the authority that issued the card."),
     "authorisation_letter": _doc(
@@ -691,6 +700,9 @@ DOCS: dict[str, dict] = {
               r"laporan\s*pemeriksaan\s*(?:kesihatan|perubatan)|medical\s*examination|pengamal\s*perubatan|"
               r"medical\s*practitioner|layak\s*(?:untuk\s*)?memandu|fit\s*to\s*drive|kelakuan\s*baik|good\s*conduct|"
               r"rekod\s*jenayah|criminal\s*record",
+        name=r"sijil\s*(?:kursus|kehadiran|penyertaan|tamat\s*kursus|kelakuan\s*baik)|"
+             r"certificate\s*of\s*(?:attendance|completion|participation|good\s*conduct)|"
+             r"laporan\s*pemeriksaan\s*(?:kesihatan|perubatan)|medical\s*examination\s*report",
         hints="title is the certificate's own heading as printed. result is given only for a medical report: fit, unfit "
               "or temporarily unfit, as the report says; it is null for every other certificate."),
 }
@@ -853,13 +865,27 @@ def prompt(kind: str) -> str:
     return text + "\n- The field names say what each value is. Amounts are as printed, without the currency."
 
 
+def _own_line(name, text: str) -> bool:  # noqa: ANN001
+    """Whether a text holds a kind's name as a title does: on a short line or in a cell of its own, not in a
+    sentence ("the certificate of attendance will be issued to those who ...") and not as a label."""
+    return any(len(piece.split()) <= 8 and name.search(piece) and not headings.is_label(piece)
+               for piece in re.split(r"\n|\s{2,}", text))
+
+
+def hits(kind: str, text: str) -> int:
+    """How many different words of a kind a text uses; none where the kind is known by its name and the text
+    does not print it as a line of its own."""
+    d = DOCS[kind]
+    if d["words"] is None or (d["name"] is not None and not _own_line(d["name"], text)):
+        return 0
+    return len({m.lower() for m in d["words"].findall(text)})
+
+
 def guess(text: str) -> Optional[str]:
     """The catalogue kind whose words the text uses most, when it uses at least three different ones."""
     best, best_hits = None, 2
-    for kind, d in DOCS.items():
-        if d["words"] is None:
-            continue
-        hits = len({m.lower() for m in d["words"].findall(text)})
-        if hits > best_hits:
-            best, best_hits = kind, hits
+    for kind in DOCS:
+        found = hits(kind, text)
+        if found > best_hits:
+            best, best_hits = kind, found
     return best

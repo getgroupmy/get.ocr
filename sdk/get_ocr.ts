@@ -9,6 +9,10 @@
  *     if (bill.checks_passed !== true || bill.not_found_in_text.length) { ... } // have a person look
  *     const job = await ocr.queue(pdfBytes, { type: "bank_statement", externalRef: "acc-42" });
  *     const done = await ocr.wait(job.id);
+ *     // one call for an upload slot: what the picture is, whether it is the paper asked for, and its fields
+ *     const a = await ocr.analyse(photo, { expect: ["driving_licence"] });
+ *     if (a.identify.matches_expected === false) { ... }       // it says it is another paper: a.identify.label
+ *     else if (a.extract?.status === "done") { ... }           // a.extract.fields; matches_expected null: not confirmed
  *
  * The reading happens on the GET OCR server, not in the app. Call it from your
  * server only: the API key must never be in a mobile or web app. A phone sends
@@ -51,6 +55,19 @@ export interface ExtractOptions extends OcrOptions {
   includeText?: boolean;
 }
 
+export interface AnalyseOptions extends OcrOptions {
+  /** The kinds the document should be, as types() lists them: ["driving_licence"], at most 10. Left out: nothing is
+   *  expected and matches_expected is null. A kind whose identified_by in types() is empty can never be confirmed. */
+  expect?: string[];
+  /** What to answer with besides what the document is: "read" (its text and lines), "extract" (its fields).
+   *  Default: ["extract"]. */
+  want?: ("identify" | "read" | "extract")[];
+  /** With want "read": "text" leaves the lines out. */
+  detail?: "lines" | "text";
+  /** With want "read": also list each page's QR codes and barcodes with the page. They are in `codes` either way. */
+  codes?: boolean;
+}
+
 export interface OcrLine {
   text: string;
   /** null for a line taken from a PDF's own text. */
@@ -90,6 +107,9 @@ export interface OcrResult {
   document_type?: string | null;
   /** The document's kind as people say it, e.g. "Driving licence"; null when it was not recognised. */
   document_label?: string | null;
+  /** Which version or layout of that kind it is, where the page shows one (see `layouts` in types()); else null. */
+  document_layout?: string | null;
+  document_layout_label?: string | null;
   engine: string;
   /** "image", "pdf", "docx" or "xlsx". */
   kind: string;
@@ -116,6 +136,9 @@ export interface ExtractResult {
   identified_type?: string | null;
   /** The document's kind as people say it, e.g. "Driving licence"; null when it was not recognised. */
   document_label?: string | null;
+  /** Which version or layout of that kind it is, where the page shows one (see `layouts` in types()); else null. */
+  document_layout?: string | null;
+  document_layout_label?: string | null;
   fields: Record<string, unknown>;
   checks: OcrCheck[];
   /** true only when every check that could be made passed. */
@@ -125,6 +148,61 @@ export interface ExtractResult {
   evidence?: Record<string, string>;
   sources?: Record<string, unknown>;
   text?: string;
+  [more: string]: unknown;
+}
+
+/** What a document was found to be, from its pages alone: the same with the model running or not. */
+export interface Identified {
+  /** The kind, as types() lists it; null when the pages do not say what they are. */
+  type: string | null;
+  label: string | null;
+  /** Which version or layout of the kind, where the page shows one. */
+  layout: string | null;
+  layout_label: string | null;
+  /** How the name is known, strongest first: "form" (the page shows that form's layout: this says nothing about the
+   *  paper being genuine), "heading" (its title), "words" (the text uses that kind's words, or the page is known by
+   *  what it prints, such as its own number; nothing else was checked). */
+  named_by: "form" | "heading" | "words" | null;
+  /** The page that named the document. */
+  page: number | null;
+  /** Without a name: "no_text" (nothing could be read: ask for a better picture) or "not_recognised". */
+  reason: "no_text" | "not_recognised" | null;
+  expected: string[] | null;
+  /** true: it is one of the kinds expected. false: its first page says, by its form or its heading, that it is
+   *  another paper (`type`), and that leaves none of the expected kinds open. null: it does not say what it is, what
+   *  it says does not settle it, or nothing was expected. Take null as "not confirmed", never as "wrong". */
+  matches_expected: boolean | null;
+  /** What else the first three pages are, for a file that holds more than one paper. */
+  also: { page: number; type: string; label: string }[];
+}
+
+/** The fields of an analysed document: read, not read, or not to be had this time. */
+export type ExtractPart =
+  | ({ status: "done"; /** The kind the fields were read as. Only `identify` says what the document is. */ read_as: string;
+       read_by?: string; fields: Record<string, unknown>; checks: OcrCheck[]; checks_passed: boolean | null;
+       not_found_in_text: string[]; evidence?: Record<string, string>; sources?: Record<string, unknown>;
+       model_calls?: number } & Record<string, unknown>)
+  | { status: "skipped"; /** "not_expected": the document says it is another kind. "cannot_tell_which": several kinds
+       were expected and nothing shows which this is. */ reason: "not_expected" | "cannot_tell_which" }
+  | { status: "failed"; error: string; message: string; /** The same request may work later (the model was busy or down). */ retryable: boolean };
+
+export interface AnalyseResult {
+  want: string[];
+  identify: Identified;
+  /** Present when the fields were asked for (they are by default). */
+  extract?: ExtractPart;
+  /** Present with want "read". */
+  read?: { text: string; pages: OcrPage[] };
+  engine: string;
+  kind: string;
+  page_count: number;
+  /** A file longer than the server reads at once is read on its first pages. */
+  pages_read: number;
+  pages: { page: number; width: number; height: number; source: string; confidence: number | null; [more: string]: unknown }[];
+  codes: Record<string, unknown>[];
+  /** When this key first sent the same file, if it has. */
+  duplicate_file_first_seen: string | null;
+  duration_ms: number;
   [more: string]: unknown;
 }
 
@@ -142,6 +220,8 @@ export interface OcrJob {
   document_type?: string | null;
   identified_type?: string | null;
   document_label?: string | null;
+  document_layout?: string | null;
+  document_layout_label?: string | null;
   result?: OcrResult | ExtractResult | null;
 }
 
@@ -200,6 +280,18 @@ export class GetOcr {
     return this.post("/v1/extract", file, options) as Promise<ExtractResult>;
   }
 
+  /**
+   * One call for a slot that takes one kind of paper: what the document is, whether it is what you asked your user
+   * for (`expect`), and its fields. The fields of a document that says it is another kind are not read. A part that
+   * cannot be had (the model busy or down) does not fail the call: `extract.status` is then "failed", with
+   * `retryable`, and `identify` is whole all the same.
+   */
+  analyse(file: OcrFile, options: AnalyseOptions = {}): Promise<AnalyseResult> {
+    return this.post("/v1/analyse", file, options, {
+      expect: options.expect?.join(","), want: options.want?.join(","), detail: options.detail, codes: options.codes,
+    }) as Promise<AnalyseResult>;
+  }
+
   /** For a long document: answers at once with a job. The result comes by webhook, or by wait() or job(). */
   queue(file: OcrFile, options: ExtractOptions = {}): Promise<OcrJob> {
     return this.post("/v1/jobs", file, options) as Promise<OcrJob>;
@@ -247,7 +339,7 @@ export class GetOcr {
     return this.call("GET", "/health") as Promise<Record<string, unknown>>;
   }
 
-  private post(path: string, file: OcrFile, o: ExtractOptions): Promise<unknown> {
+  private post(path: string, file: OcrFile, o: ExtractOptions, more: Record<string, unknown> = {}): Promise<unknown> {
     const form = new FormData();
     const blob = file instanceof Blob ? file : new Blob([file as BlobPart]);
     form.append("file", blob, o.filename ?? "document");
@@ -265,6 +357,7 @@ export class GetOcr {
     set("split", o.split);
     set("include_text", o.includeText);
     if (o.fields !== undefined) set("fields", Array.isArray(o.fields) ? o.fields.join(",") : JSON.stringify(o.fields));
+    for (const [name, value] of Object.entries(more)) set(name, value);
     return this.call("POST", path, form, o.timeoutMs);
   }
 

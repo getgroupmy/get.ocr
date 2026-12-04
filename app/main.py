@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from starlette.formparsers import MultiPartParser
 
 from . import engine, jawi, llm, service, signatures
 from .auth import find_client
@@ -73,6 +74,9 @@ class _BodySizeLimitMiddleware:
 
 
 app.add_middleware(_BodySizeLimitMiddleware)
+# A file sent in a form stays in memory, as one sent in JSON does: the form parser moves a part larger than
+# this (1 MB as it comes) to a temporary file on disk, so it is set above the largest body the ceiling lets in.
+MultiPartParser.spool_max_size = get_settings().max_upload_bytes * 4 // 3 + 65536 + 1
 
 
 class _AdminStaysHome:

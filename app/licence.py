@@ -126,8 +126,8 @@ def _vocational(lines: list[dict]) -> dict:
     return f
 
 
-VOCATIONAL_TITLES = ("lesenvokasionalmalaysia", "malaysianvocationallicence")
-DRIVING_TITLES = ("lesenmemandu", "drivinglicence", "lesenmemandumalaysia", "drivinglicencemalaysia")
+VOCATIONAL_TITLES = ("lesen vokasional malaysia", "malaysian vocational licence")
+DRIVING_TITLES = ("lesen memandu", "driving licence", "lesen memandu malaysia", "driving licence malaysia")
 # the card's own labels are printed in both languages with a stroke between: a form that asks about a licence has none
 _CARD_LABEL = re.compile(r"warganegara\s*/\s*n|pengenalan\s*/\s*[il1]|kelas\s*/\s*c|tempoh\s*/\s*v|alamat\s*/\s*a|tarikh\s*lahir\s*/\s*d", re.I)
 _CLASS_CODES = re.compile(r"(?:(?:B2|B1|E1|E2|A1|DA|[A-IM])\s?){1,8}")
