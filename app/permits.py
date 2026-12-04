@@ -388,6 +388,30 @@ _WHOLLY_VERDICT = re.compile(r"\W*(" + _VERDICT + r")\W*", re.I)
 _VERDICT_LABEL = re.compile(r"^\W*(?:keputu[s5]an(?:\s*pemeriksaan)?|status\s*pemeriksaan|(?:inspection\s*)?result(?=\s*:))\b(?:\s*/\s*(?:inspection\s*)?result\b)?(.*)$", re.I)
 
 
+_VERDICT_WORD = re.compile(r"(?<![A-Za-z])(" + _VERDICT + r")(?![A-Za-z])", re.I)
+
+
+def _verdict_in_row(box: tuple, others: list, width: float) -> Optional[str]:
+    """The verdict of a lone label read into one line with another cell of its row ("24-DEC-2023 LULUS"): the one
+    verdict word of a line right of the label and at most two line heights lower, the word itself standing right of
+    the label. A legend's key ("A LULUS", "L = LULUS"), an item's verdict after a colon, a line with two verdict
+    words and a sentence are none."""
+    height, level = max(box[3] - box[1], 1), (box[1] + box[3]) / 2
+    found = []
+    for b, t in others:
+        if not (level <= (b[1] + b[3]) / 2 and b[1] < box[3] + 2 * height and b[2] > box[2]) or _VERDICT_LABEL.match(t):
+            continue
+        words = list(_VERDICT_WORD.finditer(t))
+        if len(words) != 1 or len(t.split()) > 5:  # a sentence about vehicles that fail is no cell
+            continue
+        m = words[0]
+        x = b[0] + (b[2] - b[0]) * m.start() / max(len(t), 1)  # where the word stands, by its place in the line
+        if not box[2] - 5 <= x < box[2] + 0.42 * width or re.search(r"(?:[=:]|(?:^|\s)[A-Za-z]\W*)\s*$", t[:m.start()]):
+            continue
+        found.append((b[1], x, " ".join(m.group(1).upper().split())))
+    return min(found)[2] if found else None
+
+
 def _verdict(lines: list[dict], width: float) -> Optional[str]:
     """Whether the vehicle passed, as the report says it: the word after KEPUTUSAN or STATUS PEMERIKSAAN on a line
     that begins with it ("NO. KEPUTUSAN" is the report's number), else on the nearest line beside or under that
@@ -438,7 +462,10 @@ def _verdict(lines: list[dict], width: float) -> Optional[str]:
             lower = min(((b[1], t) for b, t in others if box[2] - 5 <= b[0] < box[2] + 0.42 * width
                          and level <= (b[1] + b[3]) / 2 and b[1] < box[3] + 2.5 * height and _WHOLLY_VERDICT.fullmatch(t)),
                         default=None)
-            labelled.append(next((said(found[1]) for found in (beside, under, lower) if found and said(found[1])), None))
+            verdict = next((said(found[1]) for found in (beside, under, lower) if found and said(found[1])), None)
+            if not verdict:
+                verdict = _verdict_in_row(box, others, width)
+            labelled.append(verdict)
         elif said(text) and not any(b[2] <= box[0] + 5 and abs((b[1] + b[3]) / 2 - level) < 0.9 * height
                                     and not (_VERDICT_LABEL.match(t) and not _clean(_VERDICT_LABEL.match(t).group(1))) for b, t in others):
             alone.append(said(text))

@@ -433,3 +433,18 @@ def test_the_issuer_is_given_in_its_one_spelling_whatever_the_case_or_a_lost_spa
         "LAND PUBLIC TRANSPORT AGENCY"
     sabah = _at("Lembaga Pelesenan Kenderaan Perdagangan Sabah", 500, 190, 40)
     assert apad("AGENSI PENGANGKUTAN AWAM DARAT", sabah)["issuer_name"] == "LEMBAGA PELESENAN KENDERAAN PERDAGANGAN SABAH"
+
+
+def test_a_lone_verdict_label_s_stamp_read_into_one_line_with_another_cell_of_its_row_is_the_verdict():
+    # KEPUTUSAN alone at the right column's labels; the verdict ~440 px right of it and ~45 px lower, read into one
+    # line with the cell before it on its row; the legend further down is never taken
+    legend = (_at("A LULUS", 951, 1500), _at("A GAGAL", 951, 1540))
+    assert result(_at("KEPUTUSAN", 951, 1300), _at("24-DEC-2023 LULUS", 1250, 1345), *legend) == "LULUS"
+    assert result(_at("KEPUTUSAN", 951, 1300), _at("BERKALA GAGAL", 1298, 1345), *legend) == "GAGAL"
+    # the legend, an item's verdict after a colon or a legend's key in reach are still no verdict
+    assert result(_at("KEPUTUSAN", 951, 1300), *legend) is None
+    assert result(_at("KEPUTUSAN", 951, 1300), _at("BREK : GAGAL", 1250, 1345)) is None
+    assert result(_at("KEPUTUSAN", 951, 1300), _at("L = LULUS", 1322, 1345)) is None
+    # a line with two verdict words, or out of reach further down, says nothing
+    assert result(_at("KEPUTUSAN", 951, 1300), _at("LULUS GAGAL", 1394, 1345)) is None
+    assert result(_at("KEPUTUSAN", 951, 1300), _at("24-DEC-2023 LULUS", 1250, 1400)) is None
