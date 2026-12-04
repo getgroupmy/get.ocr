@@ -332,3 +332,21 @@ def test_the_licence_s_pair_under_the_number_printed_large_is_read_and_the_insur
     labelled = cells(SCREEN_HEAD[:4] + ["NORTHWIND TAKAFUL MALAYSIA BHD", ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
                                         ("No Kenderaan", "WXY1234")] + LICENCE_PAIR)
     assert dates(labelled) != ("2025-11-20", "2026-11-19")
+
+
+def test_the_licence_s_pair_under_the_number_with_the_app_s_car_icon_before_it_is_read():
+    # the insurer's name, its pair, the vehicle's number alone on a line but for the app's car icon at its left (read
+    # as a mark, or a letter), then the licence's pair
+    rows = SCREEN_HEAD + ["NORTHWIND TAKAFUL MALAYSIA AM", ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
+                          "WXY1234"] + LICENCE_PAIR
+    for icon in ("=", "o", "©", "|"):
+        lines = cells(rows) + [_at(icon, 10, 50 + 60 * 8)]
+        out = roadtax.parse([page(lines)], today=TODAY)
+        assert out["fields"] == {"plate_number": "WXY1234", "period_start": "2025-11-21", "expiry_date": "2026-11-20",
+                                 "owner_name": "AHMAD BIN ALI"}, icon
+        assert out["extra"] == {"expired": True} and roadtax.layout(lines) == DIGITAL, icon
+    # a word at the number's left is a label, and the number its value: the pair under it is not taken for the licence's
+    # by that number
+    labelled = cells(SCREEN_HEAD[:4] + ["NORTHWIND TAKAFUL MALAYSIA AM", ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
+                                        ("No Kenderaan", "WXY1234")] + LICENCE_PAIR)
+    assert dates(labelled) != ("2025-11-20", "2026-11-19")

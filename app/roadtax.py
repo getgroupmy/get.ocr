@@ -249,10 +249,12 @@ def _alone(line: dict, texts: list) -> bool:
     """Whether a line stands as one of its own: nothing at its left on its row, as a value has its label. A line
     at its left counts only where each stands within the other's height (the vehicle's number printed large, or
     set a little off the rows, reaches the row beside it), and a date's label or a date at its left is another
-    row's, never the label of a number."""
+    row's, never the label of a number. Nor is a mark with no word in it (the app's car icon before the number,
+    read as "=" or "o"): a label holds a word of two letters at least."""
     mid, height, x0 = _mid(line), _height(line), _span(line)[0]
     return not any(_span(other)[0] < x0 and abs(_mid(other) - mid) < min(height, _height(other))
-                   and not _DATE_LABEL.search(u) and not _DATE.search(u) for other, u in texts if other is not line)
+                   and not _DATE_LABEL.search(u) and not _DATE.search(u) and re.search(r"\w{2}", u)
+                   for other, u in texts if other is not line)
 
 
 def _labelled(texts: list, seen: Optional[list] = None) -> dict:
