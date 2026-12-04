@@ -306,3 +306,130 @@ def test_the_identity_number_is_read_with_a_stop_a_note_after_a_stroke_or_a_shor
         assert apad("800101-14-5678", _at(value, 730, 673))["id_number"] == "800101145678", value
     for value in ("TEL 601234567890", "RUJ: 202310130001", "800101-14-5678 / 2"):
         assert apad("800101-14-5678", _at(value, 730, 673)).get("id_number") is None, value
+
+
+# --- after the independent check ----------------------------------------------------------------------
+def test_a_workshop_or_insurer_page_headed_laporan_pemeriksaan_that_mentions_puspakom_is_no_inspection():
+    workshop = cells(["NORTHWIND AUTO WORKSHOP SDN BHD", "LAPORAN PEMERIKSAAN", "Pemeriksaan pra-PUSPAKOM", ("No. Pendaftaran", "WXY1234"),
+                      ("Buatan", "PERODUA"), ("Model", "MYVI 1.5"), ("Odometer", "86,412 KM"), ("Brek", "LULUS"), ("Tayar", "GAGAL")])
+    insurer = cells(["NORTHWIND TAKAFUL BERHAD", "LAPORAN PEMERIKSAAN", ("No. Polisi", "P/23/000123"), ("No. Pendaftaran", "WXY1234"),
+                     ("No. Casis", "PL1BH6STRJG032754"), ("No. Enjin", "S4PHVK6058"), ("Buatan", "PROTON"), ("Tahun Diperbuat", "2008"),
+                     "Kenderaan lebih 15 tahun perlu laporan PUSPAKOM"])
+    for lines in (workshop, insurer):
+        assert not permits.is_inspection(lines) and permits.inspection_layout(lines) is None
+        assert inspected(lines, 1400) is None
+    # Puspakom's own short-headed form is still the report
+    assert permits.inspection_layout(FORM_NUMBERED) == REPORT_CODE
+
+
+def test_a_report_whose_heading_was_not_read_is_still_the_report_and_read_by_its_labels():
+    headless = [ln for ln in REPORT if ln["text"] != "LAPORAN PEMERIKSAAN KENDERAAN"]
+    assert len(headless) == len(REPORT) - 1
+    assert permits.is_inspection(headless) and permits.inspection_layout(headless) == REPORT_CODE
+    f = inspected(headless)["fields"]
+    assert (f["make"], f["owner_name"], f["mileage_km"], f["result"], f["inspection_date"]) == \
+        ("PROTON", "AHMAD BIN ALI", "86412", "LULUS", "2023-12-24")
+    assert permits.inspection_layout(SLIP) == SLIP_CODE
+
+
+def test_a_page_that_names_the_report_with_neither_validity_words_nor_berkala_is_not_the_slip():
+    bare = [ln for ln in SLIP if ln["text"] not in ("SAH SEHINGGA/VALID UNTIL", "BERKALA-05-NOV-2024")]
+    assert permits.inspection_layout(bare) == SLIP_CODE
+    assert permits.inspection_layout(bare + [_at("Rujuk Laporan Pemeriksaan Kenderaan", 20, 495)]) is None
+
+
+def test_a_stamp_far_right_of_a_lone_verdict_label_is_the_verdict():
+    assert result(_at("KEPUTUSAN", 170, 1300), _at("LULUS", 1400, 1290, 60)) == "LULUS"
+    assert result(_at("KEPUTUSAN PEMERIKSAAN", 170, 1300), _at("LULUS", 1500, 1280, 80)) == "LULUS"
+    # an item's verdict to the right of its item is still no stamp
+    assert result(_at("BREK", 170, 1300), _at("GAGAL", 1400, 1300)) is None
+
+
+def test_the_verdict_in_english_first_after_result_or_with_a_note_after_the_dash():
+    item = _at("BREK : GAGAL", 170, 1100)
+    for text, verdict in (("KEPUTUSAN: PASS / LULUS", "LULUS"), ("KEPUTUSAN: FAIL (GAGAL)", "GAGAL"), ("RESULT: PASS", "PASS"),
+                          ("INSPECTION RESULT : PASS", "PASS"), ("KEPUTUSAN: LULUS - SAH 6 BULAN", "LULUS")):
+        assert result(item, _at(text, 170, 1300)) == verdict, text
+    for text in ("KEPUTUSAN: PASS / GAGAL", "TEST RESULT: PASS", "KEPUTUSAN: LULUS - BERSYARAT", "KEPUTUSAN: LULUS - TIDAK",
+                 "KEPUTUSAN: LULUS BERSYARAT"):
+        assert result(item, _at(text, 170, 1300)) is None, text
+
+
+def test_the_issuer_is_read_with_apad_or_malaysia_joined_by_a_comma_a_dash_or_in_the_other_order():
+    for v in ("AGENSI PENGANGKUTAN AWAM DARAT, MALAYSIA", "AGENSI PENGANGKUTAN AWAM DARAT (APAD), MALAYSIA",
+              "AGENSI PENGANGKUTAN AWAM DARAT MALAYSIA (APAD)", "AGENSI PENGANGKUTAN AWAM DARAT - APAD"):
+        assert apad("AGENSI PENGANGKUTAN AWAM DARAT", _at(v, 600, 190, 40))["issuer_name"] == "AGENSI PENGANGKUTAN AWAM DARAT", v
+    said = _at("AGENSI PENGANGKUTAN AWAM DARAT, MALAYSIA MENGELUARKAN PERMIT INI", 600, 190, 40)
+    assert "issuer_name" not in apad("AGENSI PENGANGKUTAN AWAM DARAT", said)
+
+
+def test_the_identity_number_is_read_after_no_k_p():
+    for value in ("NO. K/P 800101-14-5678", "NO. MYKAD: 800101-14-5678"):
+        assert apad("800101-14-5678", _at(value, 730, 673))["id_number"] == "800101145678", value
+    for value in ("TEL 601234567890", "RUJ: 202310130001"):
+        assert apad("800101-14-5678", _at(value, 730, 673)).get("id_number") is None, value
+
+
+def test_the_operator_is_read_past_a_stop_after_its_number_and_with_bhd_misread():
+    for value, pair in (("NORTHWIND RIDES SDN BHD (202201099999).", ("NORTHWIND RIDES SDN BHD", "202201099999")),
+                        ("NORTHWIND RIDES SDN BHD (202201099999) ,", ("NORTHWIND RIDES SDN BHD", "202201099999")),
+                        ("NORTHWIND RIDES SDN BHO", ("NORTHWIND RIDES SDN BHO", None))):
+        f = permit(replaced(PERMIT, "NORTHWIND RIDES SDN BHD (202201099999)", _at(value, 400, 500, 45)))["fields"]
+        assert (f["operator_name"], f["operator_registration"]) == pair, value
+
+
+def test_the_number_of_seats_is_read_with_a_word_after_its_note():
+    for value in ("4 (Termasuk Pemandu) orang", "4 (Termasuk Pemandu) penumpang"):
+        assert apad("4 (Termasuk Pemandu)", _at(value, 730, 781))["seating_capacity"] == "4", value
+    assert apad("4 (Termasuk Pemandu)", _at("4 (Termasuk Pemandu) 2023", 730, 781)).get("seating_capacity") is None
+
+
+# --- the owner's papers that lost a value, and the second check ---------------------------------------
+def test_a_stamp_right_of_and_a_little_under_a_lone_keputusan_label_is_the_verdict_and_never_the_legend():
+    # the shape of a real report: KEPUTUSAN alone on its row, the verdict alone further right and about two lines lower
+    # with other print far to its left on that row, and a legend further down with its key lines
+    legend = [_at("L  LULUS", 170, 1520), _at("__________", 330, 1520), _at("G  GAGAL", 170, 1560), _at("__________", 330, 1560)]
+    for verdict, h in (("PASSED", 24), ("FAILED", 24), ("PASSED", 60), ("GAGAL", 80)):
+        assert result(_at("KEPUTUSAN", 951, 1300), _at("TANDATANGAN PEGAWAI", 170, 1345),
+                      _at(verdict, 1394, 1345, h), *legend) == verdict, (verdict, h)
+    # the legend alone under the label gives nothing
+    assert result(_at("KEPUTUSAN", 951, 1300), _at("TANDATANGAN PEGAWAI", 170, 1345), *legend) is None
+    # an item table under a KEPUTUSAN column still gives no item's verdict
+    table = [_at("PERKARA", 170, 1100), _at("KEPUTUSAN", 900, 1100), _at("BREK", 170, 1140), _at("LULUS", 900, 1140),
+             _at("TAYAR", 170, 1180), _at("GAGAL", 900, 1180)]
+    assert result(*table) is None
+
+
+def test_a_short_headed_form_whose_centre_line_carries_a_code_or_an_insurance_note_is_still_the_report():
+    for centre in ("J01 PUSPAKOM SHAH ALAM", "B05 PUSPAKOM SHAH ALAM", "PUSAT PEMERIKSAAN PUSPAKOM SHAH ALAM",
+                   "Pusat Pemeriksaan Puspakom Shah Alam"):
+        lines = replaced(FORM_NUMBERED, "PUSPAKOM SHAH ALAM", _at(centre, 170, 200))
+        assert permits.is_inspection(lines) and permits.inspection_layout(lines) == REPORT_CODE, centre
+        f = inspected(lines)["fields"]
+        assert (f["make"], f["year_made"], f["mileage_km"], f["result"]) == ("PROTON", "2017", "123456", "LULUS"), centre
+    noted = FORM_NUMBERED + [_at("Sila bawa salinan polisi insurans semasa", 170, 1100)]
+    assert permits.is_inspection(noted) and permits.inspection_layout(noted) == REPORT_CODE
+    assert inspected(noted)["fields"]["make"] == "PROTON"
+
+
+def test_a_verdict_with_a_count_or_not_applicable_after_the_dash_is_read():
+    item = _at("BREK : GAGAL", 170, 1100)
+    for text, verdict in (("KEPUTUSAN: GAGAL - 3 ITEM", "GAGAL"), ("KEPUTUSAN: LULUS - TIDAK BERKENAAN", "LULUS")):
+        assert result(item, _at(text, 170, 1300)) == verdict, text
+    assert result(item, _at("KEPUTUSAN: LULUS - TIDAK", 170, 1300)) is None
+
+
+def test_bho_alone_is_no_company_and_a_semicolon_after_the_operator_s_number_is_passed_over():
+    f = permit(replaced(PERMIT, "NORTHWIND RIDES SDN BHD (202201099999)", _at("NORTHWIND RIDES SDN BHD (202201099999);", 400, 500, 45)))["fields"]
+    assert (f["operator_name"], f["operator_registration"]) == ("NORTHWIND RIDES SDN BHD", "202201099999")
+    f = permit(replaced(PERMIT, "NORTHWIND RIDES SDN BHD (202201099999)", _at("BHO TRAVEL", 400, 500, 45)))["fields"]
+    assert f.get("operator_name") is None
+
+
+def test_the_issuer_is_given_in_its_one_spelling_whatever_the_case_or_a_lost_space():
+    for v in ("Agensi Pengangkutan Awam Darat", "AGENSI PENGANGKUTANAWAM DARAT", "agensi pengangkutan awam darat (APAD)"):
+        assert apad("AGENSI PENGANGKUTAN AWAM DARAT", _at(v, 600, 190, 40))["issuer_name"] == "AGENSI PENGANGKUTAN AWAM DARAT", v
+    assert apad("AGENSI PENGANGKUTAN AWAM DARAT", _at("Land Public Transport Agency", 600, 190, 40))["issuer_name"] == \
+        "LAND PUBLIC TRANSPORT AGENCY"
+    sabah = _at("Lembaga Pelesenan Kenderaan Perdagangan Sabah", 500, 190, 40)
+    assert apad("AGENSI PENGANGKUTAN AWAM DARAT", sabah)["issuer_name"] == "LEMBAGA PELESENAN KENDERAAN PERDAGANGAN SABAH"
