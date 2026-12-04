@@ -146,6 +146,8 @@ def _plates(texts: list) -> list:
         return found
     # by its text, not by the line: the screen prints the number again as a line of its own, over the licence's dates
     labelled = {v[1].replace(" ", "") for v in (_value(ln, texts) for ln, t in texts if _NUMBER_LABEL.fullmatch(t)) if v}
+    # or after it on its own line, where the label and its value are read as one ("No Kenderaan : JUN 2045")
+    labelled |= {t[m.end():].replace(" ", "") for m, t in ((_NUMBER_LABEL.match(t), t) for _, t in texts) if m and t[m.end():]}
     return [(ln, t) for ln, t in found if not _MONTH_YEAR.fullmatch(t) or t.replace(" ", "") in labelled]
 
 
@@ -177,7 +179,12 @@ def _one_off(read: str, word: str) -> bool:
 
 
 def _shown(texts: list) -> list:
-    """What the page says of the licence, once for each short line that holds the app's status word: True for
+    """What the page says of the licence: `_status` without the lines it was said on."""
+    return [said for _, said in _status(texts)]
+
+
+def _status(texts: list) -> list:
+    """What the page says of the licence, once for each short line that holds the app's status word, with that line: True for
     "BERKUATKUASA" (in force), False for "TIDAK BERKUATKUASA". The word is taken where a short line holds it
     ("Status : Berkuatkuasa", a bullet before it, a letter misread), not in a sentence ("Lesen ini berkuatkuasa
     dari tarikh di atas"), and not beside words that may turn its meaning. "TIDAK" read as a line of its own, at
@@ -197,13 +204,14 @@ def _shown(texts: list) -> list:
             continue
         (x0, x1), top, height = _span(ln), headings.top(ln), _height(ln)
         before = [u for other, u in _level(ln, texts) if _span(other)[0] < x0]
+        mine = [other for other, u in _level(ln, texts) if _span(other)[0] < x0]  # the status word's own label: shared by a wrap
         # where the word has its own label ("Status LKM"), a "TIDAK" over it with a label of its own is another
         # row's value ("Senarai Hitam  TIDAK"), not the first half of the word wrapped
         own_label = any(w not in nots for w in rest) or any(not _one_off(re.sub(r"\W", "", u), _NOT) for u in before)
         over = [u for other, u in texts if other is not ln and _mid(other) < top and top - _mid(other) <= 1.5 * height
                 and _span(other)[0] < x1 and _span(other)[1] > x0
-                and not (own_label and any(_span(o)[0] < _span(other)[0] for o, _ in _level(other, texts)))]
-        found.append(not (joined or nots or any(_one_off(re.sub(r"\W", "", u), _NOT) for u in before + over)))
+                and not (own_label and any(_span(o)[0] < _span(other)[0] and o not in mine for o, _ in _level(other, texts)))]
+        found.append((ln, not (joined or nots or any(_one_off(re.sub(r"\W", "", u), _NOT) for u in before + over))))
     return found
 
 
@@ -237,19 +245,29 @@ def _date_labels(texts: list) -> list:
     return _rows(labels)
 
 
-def _labelled(texts: list) -> dict:
+def _alone(line: dict, texts: list) -> bool:
+    """Whether a line stands as one of its own: nothing at its left on its row, as a value has its label. A line
+    at its left counts only where each stands within the other's height (the vehicle's number printed large, or
+    set a little off the rows, reaches the row beside it), and a date's label or a date at its left is another
+    row's, never the label of a number."""
+    mid, height, x0 = _mid(line), _height(line), _span(line)[0]
+    return not any(_span(other)[0] < x0 and abs(_mid(other) - mid) < min(height, _height(other))
+                   and not _DATE_LABEL.search(u) and not _DATE.search(u) for other, u in texts if other is not line)
+
+
+def _labelled(texts: list, seen: Optional[list] = None) -> dict:
     """The licence on a screen of labels: "Tarikh Mula" and "Tarikh Luput" each with its date beside it, and the
     owner's name beside "Nama".
 
     The screen prints such a pair twice: the insurance's, under the insurer's name, and the licence's own, under
     the vehicle's number. The licence's is answered, and only as a pair: half of one is never completed from the
     other, a date of the insurance is never answered (a screenshot cut off above the licence's pair gives no
-    date), and a start that is not before its expiry is no pair."""
+    date), and a start that is not before its expiry is no pair. Each pair's foot, and whether it is the
+    insurance's, is added to `seen` where it is given."""
     labels = _date_labels(texts)
     if not any(lb["date"] for lb in labels):
         return {}
-    numbers = [(ln, t) for ln, t in _plates(texts) if len(t.replace(" ", "")) >= 4
-               and not any(_span(o)[0] < _span(ln)[0] for o, _ in _level(ln, texts))]  # the vehicle's number as a line of its own
+    numbers = [(ln, t) for ln, t in _plates(texts) if len(t.replace(" ", "")) >= 4 and _alone(ln, texts)]
     is_number = {id(ln) for ln, _ in numbers}
     pairs: list = []
     for label in labels:
@@ -259,7 +277,8 @@ def _labelled(texts: list) -> dict:
             last.append(label)
         else:
             pairs.append([label])
-    dated = {id(lb["line"]) for lb in labels} | {id(o) for lb in labels for o, _ in _level(lb["line"], texts)}
+    # the lines of the dates' rows; a number of a line of its own that a row's tall print reaches is not one of them
+    dated = ({id(lb["line"]) for lb in labels} | {id(o) for lb in labels for o, _ in _level(lb["line"], texts)}) - is_number
 
     def above(pair: list) -> list:  # what stands over a pair that is no date, the nearest first
         top = min(_mid(lb["line"]) for lb in pair)
@@ -284,9 +303,20 @@ def _labelled(texts: list) -> dict:
         others = [p for p in own if p is not pair]
         # no other pair between the number and this one, and every other pair above the number: a line between
         # ("PERODUA MYVI") then cannot be an insurer without an insurer's word, heading a pair of its own
-        return all(max(_mid(lb["line"]) for lb in p) < number for p in others)
+        if not all(max(_mid(lb["line"]) for lb in p) < number for p in others):
+            return False
+        # each pair above the number is headed by a line of its own that is neither the number nor its label's row nor
+        # the licence's word: the insurer's name, however it is written
+        for p in others:
+            over = above(p)
+            if not over or id(over[0][0]) in is_number or re.search(r"\bLKM\b|LESEN|KENDERAAN", over[0][1]) \
+                    or any(_span(o)[0] < _span(over[0][0])[0] for o, _ in _level(over[0][0], texts)):
+                return False
+        return True
 
     own = [pair for pair in pairs if not insurances(pair)]
+    if seen is not None:
+        seen.extend((max(_mid(lb["line"]) for lb in pair), pair not in own) for pair in pairs)
     numbered = [pair for pair in own if above(pair) and id(above(pair)[0][0]) in is_number]
     if not numbered and len(own) > 1:  # a lone pair is taken as before
         numbered = [pair for pair in own if under_number(pair)]
@@ -314,6 +344,19 @@ def _labelled(texts: list) -> dict:
     return f
 
 
+def _licence_shown(texts: list) -> list:
+    """`_shown`, without a status word that stands in the insurance's section of a screen of labels: under the
+    insurance's pair, with no pair of the licence's between."""
+    seen: list = []
+    _labelled(texts, seen)
+    said = []
+    for ln, shown in _status(texts):
+        feet = [(foot, insured) for foot, insured in seen if foot < _mid(ln)]
+        if not (feet and max(feet)[1]):
+            said.append(shown)
+    return said
+
+
 def layout(lines: list[dict]) -> Optional[str]:
     """Which a page is, as one of `LAYOUTS`: the disc's face, or the licence as the MyJPJ app shows
     it. None where the page shows neither. The app's picture of the disc has the disc's shape and
@@ -322,12 +365,16 @@ def layout(lines: list[dict]) -> Optional[str]:
     under a line of the screen's own ("Semakan ...", "Keputusan Carian"), on a page that is no receipt
     for the fee: a renewal slip and an insurer's cover note print two labelled dates too."""
     texts = _texts(lines)
-    if _shown(texts):
+    disc = any(_PERIOD.search(t) for _, t in texts) or _large(texts)
+    screen = any(_SCREEN.fullmatch(t) for _, t in texts)
+    # the status word is the app's only beside the disc's marks or the screen's own line: a renewal slip prints a
+    # "Status" row too
+    if _licence_shown(texts) and (disc or screen):
         return "road_tax_digital"
-    if any(_PERIOD.search(t) for _, t in texts) or _large(texts):
+    if disc:
         return "road_tax_disc"  # the same two marks `parse` reads the disc by
     dates = _labelled(texts)
-    if "period_start" in dates and "expiry_date" in dates and any(_SCREEN.fullmatch(t) for _, t in texts) \
+    if "period_start" in dates and "expiry_date" in dates and screen \
             and not _PAID.search(" ".join(t for _, t in texts)):
         return "road_tax_digital"
     return None
@@ -383,7 +430,7 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
         extra: dict = {}
         if f.get("expiry_date"):
             extra["expired"] = date.fromisoformat(f["expiry_date"]) < (today or date.today())
-        shown = set(_shown(texts))
+        shown = set(_licence_shown(texts))
         if len(shown) == 1:  # a page that says both says neither
             extra["shown_in_force"] = shown.pop()
             if "expired" in extra:
