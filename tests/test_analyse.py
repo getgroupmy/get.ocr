@@ -31,6 +31,8 @@ CARD, PERMISSION, COURSE = (PAPERS[kind].split("\n") for kind in ("driver_card",
 ASKS = ["BORANG PERMOHONAN PEMANDU", "Nama: Aina binti Razak", "No. Lesen Memandu: 900101145677", "Kelas Lesen Memandu: D",
         "Tarikh Tamat Lesen Memandu: 01/01/2029", "Sila lampirkan salinan Lesen Memandu / Driving Licence."]
 VEHICLE_LABEL = "Vehicle registration card (VOC, geran)"
+# an invoice that says so in its heading; INVOICE_LINES carries none, and only its own number says what it is
+HEADED = [INVOICE_LINES[0], "TAX INVOICE", *INVOICE_LINES[1:]]
 
 
 def typed(lines, n=1):
@@ -58,9 +60,11 @@ def test_a_document_is_named_by_its_form_its_heading_or_its_words_and_says_which
         ("vehicle_registration", VEHICLE_LABEL, "form", 1, None)
     assert form["layout"] == "vehicle_ownership_certificate" and form["layout_label"].startswith("Vehicle ownership certificate")
     assert (form["expected"], form["matches_expected"], form["also"]) == (None, None, [])
-    heading = described(cells(INVOICE_LINES))
+    heading = described(cells(HEADED))
     assert (heading["type"], heading["label"], heading["named_by"], heading["page"]) == ("invoice", "Invoice", "heading", 1)
     assert (heading["layout"], heading["layout_label"]) == (None, None)
+    # with no heading an invoice is known by its own number: what the page prints, no surer than its words
+    assert said(described(cells(INVOICE_LINES))) == ("invoice", "words", None)
     words = described(cells(CARD))  # no page says what it is: the text uses a driver card's words, and that is all that is known
     assert (words["type"], words["named_by"], words["page"], words["reason"]) == ("driver_card", "words", None, None)
     assert words["label"] == "E-hailing or taxi driver card (Kad Pemandu)"
@@ -88,8 +92,8 @@ def test_words_never_name_a_kind_that_has_a_test_or_a_heading_of_its_own():
     text = "\n".join(ASKS)
     assert extract.guess_type(text) == "driving_licence"  # by its words alone the form would be a licence
     assert said(described(cells(ASKS), expect=["driving_licence"])) == (None, None, None)
-    # text without places: no test could look at the page, so the words are all there is, and are said to be that
-    assert said(described(typed(ASKS), expect=["driving_licence"])) == ("driving_licence", "words", True)
+    # nor as text without places, where no test could look: a form is known by its form, or not at all
+    assert said(described(typed(ASKS), expect=["driving_licence"])) == (None, None, None)
     # a payslip says so in its heading; pay words under no such heading are not taken for one
     assert said(described(cells(PAYSLIP_LINES))) == ("payslip", "heading", None)
     headless = [ln for ln in PAYSLIP_LINES if "PAYSLIP" not in ln]
@@ -111,7 +115,7 @@ def test_an_expected_kind_is_met_is_missed_or_cannot_be_told():
     assert said(met) == ("vehicle_registration", "form", True) and met["expected"] == ["road_tax", "vehicle_registration"]
     # the page says it is another paper: by its form, or by its heading
     assert said(described(ROAD_TAX, expect=["vehicle_registration", "motor_insurance"])) == ("road_tax", "form", False)
-    assert said(described(cells(INVOICE_LINES), expect=["driver_card"])) == ("invoice", "heading", False)
+    assert said(described(cells(HEADED), expect=["driver_card"])) == ("invoice", "heading", False)
     assert said(described(PERMIT, expect=["driver_card"])) == ("driver_permit", "form", False)  # the vehicle's permit is not the driver's card
     # the page does not say what it is: it cannot be told, and that is not "no"
     unknown = described(cells(LETTER), expect=["vehicle_registration"])
@@ -127,7 +131,7 @@ def test_an_expected_kind_is_met_is_missed_or_cannot_be_told():
 
 
 def test_the_expected_paper_may_stand_behind_another_in_the_file():
-    cover, grant, disc = cells(INVOICE_LINES), cells(CERTIFICATE), ROAD_TAX
+    cover, grant, disc = cells(HEADED), cells(CERTIFICATE), ROAD_TAX
     found = described(cover, grant, expect=["vehicle_registration"])
     assert said(found) == ("vehicle_registration", "form", True) and found["page"] == 2
     assert found["layout"] == "vehicle_ownership_certificate"
@@ -145,6 +149,95 @@ def test_the_expected_paper_may_stand_behind_another_in_the_file():
     assert numbered["page"] == 5
     # a document says what it is on its first three pages
     assert said(described(cells(["one"]), cells(["two"]), cells(["three"]), DRIVING, expect=["driving_licence"])) == (None, None, None)
+
+
+# --- what may say a document is something else, and what may only agree --------------------------
+STATEMENT = ["NORTHWIND BANK BERHAD", "Statement Period : 01/11/2026 - 30/11/2026", ("Opening Balance", "1,000.00"),
+             ("03/11 DuitNow transfer", "50.00"), ("Closing Balance", "950.00")]  # a bank's, with no heading
+EWALLET = ["NORTHWIND PAY SDN BHD", "eWallet Transaction History", "Statement Period : 01/11/2026 - 30/11/2026",
+           ("Name", ": AHMAD BIN ALI"), ("Opening Balance", "100.00"), ("03/11 Reload", "50.00"),
+           ("05/11 Payment NORTHWIND RIDES", "20.00"), ("Closing Balance", "130.00")]
+BANK_LETTER = ["NORTHWIND BANK BERHAD", "Tarikh / Date : 01/12/2026", "KEPADA SESIAPA YANG BERKENAAN / TO WHOM IT MAY CONCERN",
+               "PENGESAHAN AKAUN / CONFIRMATION OF ACCOUNT", "We confirm that AHMAD BIN ALI maintains an account with us.",
+               ("No. Akaun / Account No", ": 1234567890"), ("Jenis Akaun / Account Type", ": Akaun Simpanan / Savings Account"),
+               "This letter is issued at the request of the account holder.", "Yours faithfully"]
+OFFICIAL_RECEIPT = ["NORTHWIND RIDES SDN BHD", "OFFICIAL RECEIPT", ("Receipt No", ": OR-0042"), ("Received from", ": AHMAD BIN ALI"),
+                    ("The sum of", ": RINGGIT MALAYSIA FIVE HUNDRED ONLY"), ("Being payment of", ": DEPOSIT"), ("RM", "500.00")]
+PHONE_BILL = ["NORTHWIND TELECOM SDN BHD", "INVOIS CUKAI / TAX INVOICE", ("No. Akaun / Account No", ": 220012345678"),
+              ("Tarikh Bil / Bill Date", ": 05/11/2026"), ("Bayar Sebelum / Due Date", ": 26/11/2026"),
+              ("Caj Semasa / Current Charges", "RM 129.00"), ("Jumlah Perlu Dibayar / Amount Due", "RM 129.00")]
+CLINIC = ["KLINIK NORTHWIND", "RECEIPT", ("Patient", ": AHMAD BIN ALI"), ("Total", "RM 65.00")]
+CARD_STATEMENT = ["NORTHWIND BANK BERHAD", "STATEMENT OF ACCOUNT", ("Card No", ": 4000 12XX XXXX 1234"),
+                  ("Statement Date", ": 01/12/2026"), ("Minimum Payment", "50.00"), ("New Balance", "1,250.80")]
+HEADED_STATEMENT = ["NORTHWIND BANK BERHAD", "PENYATA AKAUN", "Akaun Simpanan 1640-1234", "Baki Awal 1,000.00", "Baki Akhir 2,800.00"]
+DEMAND = ["NORTHWIND CREDIT BERHAD", "HIRE PURCHASE STATEMENT", ("Account No", ": 1234567890"), ("Hirer", ": AHMAD BIN ALI"),
+          ("Vehicle No", ": WXY 1234"), ("Due Date", ": 05/12/2026"), ("Amount Due", ": 650.00"), ("Outstanding Balance", ": 23,400.00")]
+
+
+def test_what_a_page_with_no_heading_prints_may_agree_with_what_is_expected_and_never_denies_it():
+    # a bank's statement with no heading shows a period and two balances: expected, it is found ...
+    assert said(described(cells(STATEMENT), expect=["bank_statement"])) == ("bank_statement", "words", True)
+    # ... but an e-wallet's statement prints the same, so the caller that expects one is not told no
+    assert said(described(cells(EWALLET), expect=["ewallet_statement"])) == ("bank_statement", "words", None)
+    assert said(described(cells(STATEMENT), expect=["payslip"])) == ("bank_statement", "words", None)
+    # an invoice known only by its number: a schedule that is a tax invoice too prints such a number
+    assert said(described(cells(INVOICE_LINES), expect=["motor_insurance"])) == ("invoice", "words", None)
+    # a bank's letter names the kind of account in two languages: one thing said twice is no statement's mark,
+    # and the letter is found to be the letter whichever kind the caller names first
+    text = "\n".join(c if isinstance(c, str) else " ".join(c) for c in BANK_LETTER)
+    assert extract.guess_type(text) == "bank_statement" and extract._marked(text) is None
+    assert said(described(cells(BANK_LETTER), expect=["bank_statement", "bank_letter"])) == ("bank_letter", "words", True)
+    assert said(described(cells(BANK_LETTER), expect=["bank_letter", "bank_statement"])) == ("bank_letter", "words", True)
+    # the kind of account alone, which a deposit slip prints too, marks no statement
+    assert extract._marked("NORTHWIND BANK BERHAD\nSavings Account / Current Account\nCash 500.00") is None
+
+
+def test_a_heading_says_a_document_is_something_else_only_where_it_rules_the_expected_kind_out():
+    # the catalogue holds kinds that are a sales paper under a more exact name: the words say which, the heading stands beside
+    found = described(cells(OFFICIAL_RECEIPT), expect=["official_receipt"])
+    assert said(found) == ("official_receipt", "words", True) and [a["type"] for a in found["also"]] == ["receipt"]
+    assert said(described(cells(PHONE_BILL), expect=["utility_bill"])) == ("utility_bill", "words", True)
+    # expected as what its heading says, a paper is that by its heading; with nothing expected the heading names it
+    assert said(described(cells(OFFICIAL_RECEIPT), expect=["receipt"])) == ("receipt", "heading", True)
+    assert said(described(cells(PHONE_BILL))) == ("invoice", "heading", None)
+    # two of the expected kind's own words under a sales heading: it may be that kind
+    assert said(described(cells(CLINIC), expect=["medical_bill"])) == ("receipt", "heading", None)
+    # a till receipt is headed as an invoice as often as not
+    assert said(described(cells(HEADED), expect=["receipt"])) == ("invoice", "heading", None)
+    # the receipt for a vehicle's licence is a road tax paper by the catalogue: not a disc, and not denied
+    licence_receipt = cells(LOOKALIKES["the receipt for a road tax, as the office heads it"])
+    assert said(described(licence_receipt, expect=["road_tax"])) == ("receipt", "heading", None)
+    assert said(described(licence_receipt, expect=["receipt", "road_tax"])) == ("receipt", "heading", True)
+    # a bank's heading stands over a card's statement too
+    assert said(described(cells(CARD_STATEMENT), expect=["card_statement"])) == ("bank_statement", "heading", None)
+    # everything else a heading does rule out
+    assert said(described(cells(HEADED), expect=["driver_card"])) == ("invoice", "heading", False)
+    assert said(described(cells(HEADED), expect=["motor_insurance", "vehicle_registration"])) == ("invoice", "heading", False)
+    assert said(described(cells(CLINIC), expect=["driver_card"])) == ("receipt", "heading", False)
+    assert said(described(cells(OFFICIAL_RECEIPT), expect=["road_tax"])) == ("receipt", "heading", False)  # not the licence's
+    assert said(described(cells(HEADED_STATEMENT), expect=["payslip"])) == ("bank_statement", "heading", False)
+    assert said(described(cells(HEADED_STATEMENT), expect=["loan_statement"])) == ("bank_statement", "heading", False)
+
+
+def test_three_words_any_demand_for_money_prints_do_not_make_a_utility_bill():
+    text = "\n".join(c if isinstance(c, str) else " ".join(c) for c in DEMAND)
+    assert extract.guess_type(text) == "utility_bill"  # as a file sent for its fields is read, for want of better
+    assert said(described(cells(DEMAND), expect=["utility_bill"])) == (None, None, None)  # an account, a due date, an amount due
+    assert said(described(cells(DEMAND))) == (None, None, None)
+    assert said(described(cells(BILL_LINES), expect=["utility_bill"])) == ("utility_bill", "words", True)  # a meter, a usage, arrears
+
+
+def test_only_the_first_page_can_say_a_document_is_something_else():
+    # a letter with a copy of the writer's card behind it: the card does not make the file a card
+    behind = described(cells(LETTER), MYKAD, expect=["authorisation_letter"])
+    assert said(behind) == ("mykad", "form", None) and behind["page"] == 2
+    # the card in front and the letter behind: the letter's words are heard, the card's own are not asked
+    found = described(MYKAD, cells(PERMISSION), expect=["authorisation_letter"])
+    assert said(found) == ("authorisation_letter", "words", True) and [a["type"] for a in found["also"]] == ["mykad"]
+    # the card alone, or with a page behind it that says nothing, is the card
+    assert said(described(MYKAD, expect=["authorisation_letter"])) == ("mykad", "form", False)
+    assert said(described(MYKAD, cells(LETTER), expect=["authorisation_letter"])) == ("mykad", "form", False)
+    assert said(described(page([]), MYKAD, expect=["authorisation_letter"])) == ("mykad", "form", False)  # an empty page is no page in front
 
 
 LOOKALIKES = {
@@ -185,6 +278,45 @@ LOOKALIKES = {
                            "Signature of insured", "For office use"],
     "a workshop's inspection checklist": ["NORTHWIND AUTO SERVICE", "VEHICLE INSPECTION CHECKLIST", ("No. Kenderaan", "WXY 1234"),
                                           ("Odometer", "86,412 KM"), ("Brek", "LULUS"), ("Lampu", "LULUS"), ("Tarikh", "24/12/2023")],
+    # papers ABOUT a policy: each quotes its number, its vehicle and its premium, and says in its heading what it is
+    "an insurer's debit note": ["NORTHWIND GENERAL INSURANCE BERHAD", "DEBIT NOTE", ("Debit Note No", ": DN-2026-000123"),
+                                ("Date", ": 01/12/2026"), ("Policy No", ": JVE4495625"), ("Insured", ": AHMAD BIN ALI"),
+                                ("Class", ": MOTOR"), ("Vehicle No", ": WXY 1234"), ("Gross Premium", ": 1,200.00"),
+                                ("Service Tax", ": 96.00"), ("Stamp Duty", ": 10.00"), ("Total Due", ": 1,306.00"),
+                                "Please pay within 14 days"],
+    "an insurer's official receipt": ["NORTHWIND GENERAL INSURANCE BERHAD", "OFFICIAL RECEIPT", ("Receipt No", ": OR-2026-000456"),
+                                      ("Date", ": 01/12/2026"), ("Received From", ": AHMAD BIN ALI"), ("Policy No", ": JVE4495625"),
+                                      ("Vehicle No", ": WXY 1234"), ("Class", ": MOTOR"), ("Amount", ": 1,306.00"),
+                                      ("Payment Mode", ": ONLINE"), "This is a computer generated receipt",
+                                      "No signature is required", "Thank you"],
+    "a workshop's invoice for a claim repair": ["NORTHWIND AUTO WORKSHOP SDN BHD", "TAX INVOICE", ("Invoice No", ": INV-7781"),
+                                                ("Date", ": 01/12/2026"), ("Insurer", ": NORTHWIND GENERAL INSURANCE BERHAD"),
+                                                ("Policy No", ": JVE4495625"), ("Vehicle No", ": WXY 1234"),
+                                                ("Chassis No", ": PM2B301S009912345"), ("Description", "Amount"),
+                                                ("Front bumper", "850.00"), ("Labour", "300.00"), ("Total", "1,150.00"), "Thank you"],
+    "an insurer's letter about the no-claim discount": [
+        "NORTHWIND GENERAL INSURANCE BERHAD", "Date : 01/12/2026", "TO WHOM IT MAY CONCERN", "CONFIRMATION OF NO CLAIM DISCOUNT",
+        ("Policy No", ": JVE4495625"), ("Insured", ": AHMAD BIN ALI"), ("Vehicle No", ": WXY 1234"), ("NCD Entitlement", ": 55 %"),
+        "We confirm that no claim was made under the above policy", "for the period 01/01/2026 to 31/12/2026.",
+        "This letter is issued at the request of the insured.", "Yours faithfully", "Underwriting Department"],
+    "a lender's statement that quotes the policy": [
+        "NORTHWIND BANK BERHAD", "HIRE PURCHASE STATEMENT", ("Account No", ": 1234567890"), ("Hirer", ": AHMAD BIN ALI"),
+        ("Vehicle No", ": WXY 1234"), ("Chassis No", ": PM2B301S009912345"), ("Insurance Policy No", ": JVE4495625"),
+        ("Insurance Expiry", ": 31/12/2026"), ("Instalment", ": 650.00"), ("Balance", ": 23,400.00"), ("Arrears", ": 0.00"),
+        ("Date", ": 01/12/2026"), "Thank you"],
+    # papers ABOUT the certificate, headed with its name under their own
+    "an application to transfer the certificate": [
+        "JABATAN PENGANGKUTAN JALAN", "PERMOHONAN PERTUKARAN HAK MILIK", "SIJIL PEMILIKAN KENDERAAN",
+        ("Nama Pemunya Berdaftar", ": AHMAD BIN ALI"), ("No. Pendaftaran", ": WXY 1234"), ("No. Casis", ": PM2B301S009912345"),
+        ("No. Enjin", ": 1NR7654"), ("Nama Pemunya Baru", ": SITI BINTI OMAR")],
+    "a checklist for correcting the card": [
+        "JABATAN PENGANGKUTAN JALAN MALAYSIA", "SENARAI SEMAK PEMBETULAN MAKLUMAT", "PERAKUAN PENDAFTARAN KENDERAAN",
+        ("Nama Pemunya Berdaftar", ": AHMAD BIN ALI"), ("No. Pendaftaran", ": WXY 1234"), ("No. Casis", ": PM2B301S009912345"),
+        ("No. Enjin", ": 1NR7654"), ("Jenis Badan", ""), ("Bahan Bakar", ""), "Dokumen yang diperlukan"],
+    "the receipt for a road tax, as the office heads it": [
+        "JABATAN PENGANGKUTAN JALAN MALAYSIA", "RESIT RASMI", "LESEN KENDERAAN MOTOR", ("No. Resit", "JPJ2025112000123"),
+        ("No. Kenderaan", "WXY1234"), ("Nama", "AHMAD BIN ALI"), ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
+        ("Jumlah", "RM 90.00"), "Resit ini adalah cetakan komputer"],
 }
 
 
@@ -194,10 +326,20 @@ def test_a_look_alike_is_never_found_to_be_the_form_it_is_sent_as():
     met = {(what, kind): said(described(cells(lines), expect=[kind]))
            for what, lines in LOOKALIKES.items() for kind in extract.STRICT_KINDS}
     assert {key: found for key, found in met.items() if found[2] is True or found[0] in extract.STRICT_KINDS} == {}
-    # and the same papers as text without places: words may then name a kind, and say that words are all they are
+    # nor as text without places (a Word file, a vision model's reading), where no form's test can look at all
     bare = {(what, kind): said(described(typed([c if isinstance(c, str) else " ".join(c) for c in lines]), expect=[kind]))
             for what, lines in LOOKALIKES.items() for kind in extract.STRICT_KINDS}
-    assert {found[1] for found in bare.values()} <= {None, "words", "heading"}
+    assert {key: found for key, found in bare.items() if found[2] is True or found[0] in extract.STRICT_KINDS} == {}
+    # a paper about a policy says what it is in its heading, and is that for the caller who expects it
+    for what, kind in (("an insurer's debit note", "debit_note"), ("an insurer's official receipt", "receipt"),
+                       ("a workshop's invoice for a claim repair", "invoice")):
+        assert said(described(cells(LOOKALIKES[what]), expect=[kind])) == (kind, "heading", True), what
+        assert said(described(cells(LOOKALIKES[what]), expect=["motor_insurance"])) == (kind, "heading", False), what
+    # one that carries no heading this service knows is nothing it can name: not what was expected, and not denied either
+    for what, kind in (("an insurer's letter about the no-claim discount", "reference_letter"),
+                       ("a lender's statement that quotes the policy", "loan_statement"),
+                       ("an application to transfer the certificate", "ownership_transfer")):
+        assert described(cells(LOOKALIKES[what]), expect=[kind])["matches_expected"] is not False, what
     # each reader does take at least one of them when told to (which is why its reading is no evidence)
     taken = {kind for kind, read in extract.FORMS.items() for lines in LOOKALIKES.values() if read([page(cells(lines))])}
     assert taken, "no look-alike is read by any reader: the test no longer shows what it is for"
@@ -206,7 +348,9 @@ def test_a_look_alike_is_never_found_to_be_the_form_it_is_sent_as():
 def test_the_catalogue_says_how_each_kind_can_be_found(client, api_key):
     types = {t["type"]: t["identified_by"] for t in client.get("/v1/types", headers=api_key).json()["types"]}
     assert {k: types[k] for k in extract.STRICT_KINDS} == {k: ["form"] for k in extract.STRICT_KINDS}
-    assert all(types[k] == ["heading"] for k in (*extract.SALE_TYPES, "payslip", "order", "bank_statement"))
+    # a sales paper and a bank's statement that carry no heading are known by what they print: no more than words
+    assert all(types[k] == ["heading", "words"] for k in (*extract.SALE_TYPES, "bank_statement"))
+    assert types["payslip"] == types["order"] == ["heading"]
     assert types["utility_bill"] == types["driver_card"] == types["certificate"] == types["ssm_certificate"] == ["words"]
     # the ways of reading are no kinds, and a few kinds no page can show itself to be: none of these is ever "matched"
     assert {k for k, how in types.items() if how == []} == {"auto", "custom", "table", "table_grid", "card_statement",
@@ -266,7 +410,7 @@ def test_what_is_wanted_is_what_is_answered(analysed, fake_model):  # noqa: F811
     answers, prompts = fake_model
     only = analysed(cells(INVOICE_LINES), want=("identify",))
     assert list(only)[:3] == ["want", "identify", "engine"] and "extract" not in only and "read" not in only
-    assert said(only["identify"]) == ("invoice", "heading", None) and prompts == []  # an invoice is named without the model
+    assert said(only["identify"]) == ("invoice", "words", None) and prompts == []  # an invoice is named without the model
     assert analysed.options["extract"] is None
     text = analysed(cells(INVOICE_LINES), want=("identify", "read"), found=[{"type": "QRCode", "text": "x", "box": [[0, 0]] * 4}])
     assert list(text)[:4] == ["want", "identify", "read", "engine"] and "extract" not in text
@@ -289,7 +433,7 @@ def test_a_paper_that_says_it_is_something_else_is_not_read_as_what_was_expected
     out = analysed(ROAD_TAX, expect=["vehicle_registration"])
     assert said(out["identify"]) == ("road_tax", "form", False)
     assert out["extract"] == {"status": "skipped", "reason": "not_expected"}
-    out = analysed(cells(INVOICE_LINES), expect=["driver_card", "certificate"])  # and the model is not kept busy with it
+    out = analysed(cells(HEADED), expect=["driver_card", "certificate"])  # and the model is not kept busy with it
     assert out["extract"] == {"status": "skipped", "reason": "not_expected"} and prompts == []
     # nothing expected: the same paper is read as what it is
     out = analysed(ROAD_TAX)
@@ -332,6 +476,49 @@ def test_among_several_expected_kinds_the_paper_is_read_as_the_one_it_is(analyse
     # ... else it is not read at all: reading it as the first of them would be a guess
     out = analysed(cells(LETTER), expect=["driver_card", "certificate"])
     assert out["extract"] == {"status": "skipped", "reason": "cannot_tell_which"} and len(prompts) == 1
+
+
+def test_which_of_several_kinds_a_paper_is_read_as_does_not_hang_on_their_order(analysed, fake_model):  # noqa: F811
+    answers, prompts = fake_model
+    notice = cells(["JABATAN PENGANGKUTAN JALAN MALAYSIA", "NOTIS", "WXY 1234", "Lesen Kenderaan Motor tamat tempoh",
+                    "Tawaran ini sah sehingga 26/03/2026"])
+    pages, texts = [page(notice)], ["\n".join(ln["text"] for ln in notice)]
+    assert extract.FORMS["road_tax"](pages) and extract.FORMS["vehicle_inspection"](pages)  # two readers take the page
+    assert extract.choose(["road_tax", "vehicle_inspection"], pages, texts) is None
+    assert extract.choose(["vehicle_inspection", "road_tax"], pages, texts) is None
+    assert extract.choose(["driver_card", "road_tax"], pages, texts) == "road_tax"  # one reader does: that one
+    for order in (["road_tax", "vehicle_inspection"], ["vehicle_inspection", "road_tax"]):
+        assert analysed(notice, expect=order)["extract"] == {"status": "skipped", "reason": "cannot_tell_which"}
+    # as many words of one kind as of the other: no answer either
+    tie = ["NORTHWIND BANK BERHAD", "TO WHOM IT MAY CONCERN", "BANK CONFIRMATION",
+           "The account holder AHMAD BIN ALI placed a fixed deposit.", "Tenure : 12 months", "Maturity : 01/12/2027"]
+    assert extract.choose(["bank_letter", "fixed_deposit_advice"], [typed(tie)], ["\n".join(tie)]) is None
+    assert extract.choose(["fixed_deposit_advice", "bank_letter"], [typed(tie)], ["\n".join(tie)]) is None
+    assert prompts == []
+
+
+def test_the_fields_come_from_the_page_the_document_was_named_by(analysed, fake_model):  # noqa: F811
+    """A reader takes the first page it can follow, on a looser test than the one a page is named
+    by. Another paper in front of the form that the looser test takes must not give its values."""
+    answers, prompts = fake_model
+    old_receipt = cells(["JABATAN PENGANGKUTAN JALAN MALAYSIA", "RESIT RASMI", "LESEN KENDERAAN MOTOR", ("No. Resit", "JPJ2022112000123"),
+                         "ABC5678", ("Nama", "SITI BINTI OMAR"), ("Tarikh Mula", "20/11/2021"), ("Tarikh Luput", "19/11/2022"),
+                         ("Jumlah", "RM 90.00"), "Resit ini adalah cetakan komputer"])
+    assert extract.FORMS["road_tax"]([page(old_receipt)])["fields"]["plate_number"] == "ABC5678"  # the reader does take it
+    out = analysed(old_receipt, ROAD_TAX, expect=["road_tax"])
+    assert said(out["identify"]) == ("road_tax", "form", True) and out["identify"]["page"] == 2
+    for out in (out, analysed(old_receipt, ROAD_TAX)):  # and with nothing expected, where the file is read as the form it holds
+        fields = out["extract"]["fields"]
+        assert out["extract"]["read_as"] == "road_tax" and out["extract"]["sources"]["plate_number"]["page"] == 2
+        assert (fields["plate_number"], fields["period_start"], fields["expiry_date"]) == ("WXY1234", "2023-07-01", "2024-06-30")
+    # a pass in front of an inspection report
+    season_pass = cells(["NORTHWIND PARKING SDN BHD", "SEASON PASS", "ABC 5678", "VALID UNTIL 31 DEC 2027"])
+    out = analysed(page(season_pass, 1, 1920, 2560), wide(REPORT, 2), expect=["vehicle_inspection"])
+    assert said(out["identify"]) == ("vehicle_inspection", "form", True) and out["extract"]["fields"]["plate_number"] == "WXY1234"
+    # the form alone, and the form in front, are read as before
+    assert analysed(ROAD_TAX, expect=["road_tax"])["extract"]["fields"]["plate_number"] == "WXY1234"
+    assert analysed(ROAD_TAX, old_receipt, expect=["road_tax"])["extract"]["fields"]["plate_number"] == "WXY1234"
+    assert prompts == []
 
 
 def test_a_part_that_cannot_be_had_is_said_in_its_place(analysed, monkeypatch):
@@ -711,7 +898,7 @@ def test_one_call_names_a_picture_checks_it_and_reads_it(client, api_key, need_e
 
 def test_the_wrong_paper_is_told_from_the_right_one_without_the_model(client, api_key, need_engine, fake_model):  # noqa: F811
     answers, prompts = fake_model
-    wrong = send(client, api_key, INVOICE_LINES, expect="vehicle_registration,road_tax", external_ref="wrong-1").json()
+    wrong = send(client, api_key, HEADED, expect="vehicle_registration,road_tax", external_ref="wrong-1").json()
     assert said(wrong["identify"]) == ("invoice", "heading", False) and wrong["identify"]["label"] == "Invoice"
     assert wrong["extract"] == {"status": "skipped", "reason": "not_expected"} and prompts == []
     # the record says what the paper was found to be, not what was expected of it
@@ -757,7 +944,7 @@ def test_a_long_file_is_read_on_its_first_pages_and_the_expected_paper_found_beh
     # pages asked for by number are read as asked, and more of them than the server reads at once are refused as elsewhere
     last = client.post("/v1/analyse", files={"file": ("pack.pdf", pdf, "application/pdf")}, data={"pages": "3", "want": "identify"},
                        headers=api_key).json()
-    assert said(last["identify"]) == ("invoice", "heading", None) and (last["identify"]["page"], last["pages_read"]) == (3, 1)
+    assert said(last["identify"]) == ("invoice", "words", None) and (last["identify"]["page"], last["pages_read"]) == (3, 1)
     many = client.post("/v1/analyse", files={"file": ("pack.pdf", pdf, "application/pdf")}, data={"pages": "1-3"}, headers=api_key)
     assert (many.status_code, many.json()["error"]) == (422, "too_many_pages")
     # the other calls still refuse a long file sent whole
@@ -814,7 +1001,7 @@ def test_fields_that_could_not_be_had_are_counted_as_a_failure_and_the_file_is_n
     assert done["extract"]["status"] == "done" and done["duplicate_file_first_seen"] is not None
     assert done["extract"]["duplicate"] == {"same_document_first_seen": None} and usage_of(made["id"])[-1] == ("extract", True, 1)
     # a paper that is not the one expected is a reading that worked: its fields were not asked of anything
-    wrong = send(client, key, INVOICE_LINES, expect="driver_card").json()
+    wrong = send(client, key, HEADED, expect="driver_card").json()
     assert wrong["extract"] == {"status": "skipped", "reason": "not_expected"} and usage_of(made["id"])[-1] == ("extract", True, 1)
 
 

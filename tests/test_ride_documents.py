@@ -269,6 +269,77 @@ def test_the_schedule_s_new_fields_reach_the_answer_as_numbers(fake_model):  # n
     assert out["evidence"]["financier_name"] == "high" and out["checks_passed"] is True and out["not_found_in_text"] == []
 
 
+# --- what the model gives, held against the page ---------------------------------------------------
+NOTE = ["NORTHWIND GENERAL INSURANCE BERHAD", "MOTOR COVER NOTE", "Insured : AHMAD BIN ALI", "Address : 5 JALAN MERANTI 3, 43000 KAJANG",
+        "Vehicle No : WXY 1234", "Chassis No : PM2B301S009912345", "Make/Model : PERODUA MYVI 1.5",
+        "Period : 01/01/2024 to 31/12/2024", "Stamp Duty 10.00"]
+GIVEN = {"insurer_name": "Northwind General Insurance Berhad", "insured_name": "AHMAD BIN ALI", "plate_number": "WXY 1234",
+         "chassis_number": "PM2B301S009912345", "seating_capacity": 5, "year_made": 2024, "stamp_duty": 10, "ncd_percent": 7}
+
+
+def typed_page(lines):
+    """A page as a file gives its own text: no line has a place."""
+    return [{"page": 1, "lines": [], "text": "\n".join(lines)}]
+
+
+def test_a_small_number_the_model_gives_has_a_place_only_where_the_page_says_what_it_is():
+    """A 5 stands in the address and a 2 in the chassis number; every date of the year holds the year."""
+    for pages in ([page(cells(NOTE))], typed_page(NOTE)):
+        missing, sources = extract.ground(dict(GIVEN), None, pages)
+        assert missing == ["ncd_percent"]  # no 7 on the page at all: made up
+        assert set(sources) == {"insurer_name", "insured_name", "plate_number", "chassis_number", "stamp_duty"}  # 10.00 is an amount
+    said = NOTE + ["Seating Capacity : 5", "Year of Manufacture 2024", "NCD 7 %"]
+    missing, sources = extract.ground(dict(GIVEN), None, [page(cells(said))])
+    assert missing == [] and set(sources) == set(GIVEN)
+    assert sources["seating_capacity"]["box"] == cells(said)[len(NOTE)]["box"]  # its own line, not the address
+    # a label in the page's other language, a number in brackets, a count before its word
+    for line in ("TEMPAT DUDUK 5", "No. of Passengers (5)", "5 seats including the driver", "Muatan Penumpang : 5 orang"):
+        assert "seating_capacity" in extract.ground({"seating_capacity": 5}, None, typed_page(NOTE + [line]))[1], line
+    for line in ("5", "Seats as per 05/01/2024", "Seat 5A", "Seat no. 1.5", "RM5"):
+        assert extract.ground({"seating_capacity": 5}, None, typed_page(NOTE[:4] + [line])) == ([], {}), line  # the address holds one
+    # a value a reader of the form took from its place is where the page first holds it, as before
+    assert set(extract.ground(dict(GIVEN, ncd_percent=None), None, [page(cells(NOTE))], placed=True)[1]) >= {"seating_capacity", "year_made"}
+
+
+def test_what_the_model_cannot_have_read_off_a_page_is_not_said_to_be_well_backed(fake_model):  # noqa: F811
+    answers, _ = fake_model
+    answers.append(dict(GIVEN, financier_name="NORTHWIND GENERAL INSURANCE BERHAD"))
+    pages = typed_page(NOTE)
+    out = extract.run(pages, [pages[0]["text"]], "motor_insurance")
+    assert (out["read_by"], out["model_calls"]) == ("model", 1)
+    f, ev = out["fields"], out["evidence"]
+    assert (f["seating_capacity"], f["year_made"], f["stamp_duty"]) == (5, 2024, 10)
+    assert (ev["seating_capacity"], ev["year_made"], ev["stamp_duty"], ev["chassis_number"]) == ("unverified", "unverified", "high", "high")
+    assert ev["ncd_percent"] == "low" and out["not_found_in_text"] == ["ncd_percent"]
+    assert "seating_capacity" not in out["sources"] and "year_made" not in out["sources"]
+    # asked for a financier, it gave the insurer: the schedule names none
+    assert f["financier_name"] is None and "financier_name" not in ev
+    answers.append(dict(GIVEN, financier_name="Ahmad bin Ali"))
+    assert extract.run(pages, [pages[0]["text"]], "motor_insurance")["fields"]["financier_name"] is None
+    lender = NOTE + ["Hire Purchase Owner : NORTHWIND BANK BERHAD", "Seating Capacity : 5"]
+    answers.append(dict(GIVEN, financier_name="NORTHWIND BANK BERHAD"))
+    out = extract.run(typed_page(lender), ["\n".join(lender)], "motor_insurance")
+    assert out["fields"]["financier_name"] == "NORTHWIND BANK BERHAD"
+    assert (out["evidence"]["financier_name"], out["evidence"]["seating_capacity"]) == ("high", "high")
+
+
+def test_todays_certificate_prints_no_seats_and_the_model_is_not_believed_when_it_gives_some(fake_model):  # noqa: F811
+    answers, _ = fake_model
+    today = ["SIJIL PEMILIKAN KENDERAAN", "No. Pendaftaran : WXY 1234", "Nama Pemunya Berdaftar : AHMAD BIN ALI",
+             "Alamat : 3 JALAN MERANTI 5, 43000 KAJANG", "No. Casis : PM2B301S009912345", "No. Enjin : 1NR7654"]
+    answers.append({"plate_number": "WXY1234", "owner_name": "AHMAD BIN ALI", "seating_capacity": 3})
+    out = extract.run(typed_page(today), ["\n".join(today)], "vehicle_registration")
+    assert out["read_by"] == "model" and out["fields"]["seating_capacity"] is None and "seating_capacity" not in out["evidence"]
+    # the card before it prints them, and a paper that names its seats is believed
+    before = ["PERAKUAN PENDAFTARAN KENDERAAN"] + today[1:] + ["TEMPAT DUDUK 5"]
+    answers.append({"plate_number": "WXY1234", "owner_name": "AHMAD BIN ALI", "seating_capacity": 5})
+    out = extract.run(typed_page(before), ["\n".join(before)], "vehicle_registration")
+    assert out["fields"]["seating_capacity"] == 5 and out["evidence"]["seating_capacity"] == "high"
+    answers.append({"plate_number": "WXY1234", "owner_name": "AHMAD BIN ALI", "seating_capacity": 5})
+    out = extract.run(typed_page(today + ["Tempat Duduk : 5"]), ["\n".join(today + ["Tempat Duduk : 5"])], "vehicle_registration")
+    assert out["fields"]["seating_capacity"] == 5
+
+
 # --- the catalogue ----------------------------------------------------------------------------------
 def test_the_catalogue_names_the_new_kinds_and_fields(client, api_key):
     types = {t["type"]: t for t in client.get("/v1/types", headers=api_key).json()["types"]}
@@ -335,6 +406,44 @@ def test_the_words_of_a_page_choose_the_new_kinds_and_leave_their_neighbours_alo
     assert doctypes.guess("Dear Sir,\nThe owner of the vehicle will call you.\nThank you.") is None
     # the new kinds stand last in the catalogue: where an older kind's words fit as well, the older kind keeps the page
     assert list(doctypes.DOCS)[-3:] == ["driver_card", "authorisation_letter", "certificate"]
+
+
+# papers about a kind's subject that are not the kind: each uses three of its words
+ABOUT = {
+    "driver_card": (
+        "AGENSI PENGANGKUTAN AWAM DARAT (APAD)\nNOTIS KEPADA SEMUA PEMANDU\nSemua pemandu e-hailing dan teksi hendaklah "
+        "memperbaharui dokumen sebelum 31 Mac 2026\nSila hubungi APAD untuk maklumat lanjut",
+        "NORTHWIND RIDES SDN BHD\nSelamat datang, pemandu E-Hailing\nJenis Perkhidmatan: Kereta 4 tempat duduk\nBerdaftar dengan APAD",
+        "AGENSI PENGANGKUTAN AWAM DARAT (APAD)\nLESEN PENGENDALI\nJenis Perkhidmatan: TEKSI\nNo. Lesen: LP-2026-0091",
+        "LEMBAGA PELESENAN KENDERAAN PERDAGANGAN SABAH (LPKP)\nLESEN KENDERAAN E-HAILING\nJenis Perkhidmatan: E-HAILING",
+        "NOTIS\nPemandu e-hailing dan teksi yang berdaftar dengan APAD hendaklah membawa kad pemandu mereka pada setiap masa"),
+    "certificate": (
+        "KLINIK NORTHWIND\nMEDICAL CERTIFICATE\nSerial No: MC 004512\nThis is to certify that I have carried out a medical "
+        "examination of\nTAN MEI LING  NRIC 900101-14-5678\nand found her unfit for duty for 2 days from 12/03/2026 to "
+        "13/03/2026\nDr LIM AH KOW\nRegistered Medical Practitioner\nPengamal Perubatan Berdaftar",
+        "AKADEMI PEMANDU NORTHWIND\nPENGESAHAN PENDAFTARAN\nKepada: TAN MEI LING\nAnda telah didaftarkan untuk Kursus PSV pada "
+        "12 Mac 2026, 8.00 pagi\nYuran: RM 200.00 (belum dibayar)\nSijil Kehadiran akan dikeluarkan kepada peserta yang telah "
+        "menghadiri kursus sepenuhnya\nSila bawa MyKad",
+        "BORANG PERMOHONAN\nNo. Sijil Kehadiran: PSV-2026-00123\nKursus PSV\nPemohon telah menghadiri kursus induksi"),
+}
+
+
+def test_words_about_a_kinds_subject_do_not_name_it_where_its_own_name_is_not_a_line_of_the_page():
+    """A notice to e-hailing drivers uses the driver card's words, and a sick note the medical report's."""
+    assert {kind: [doctypes.guess(text) for text in texts] for kind, texts in ABOUT.items()} == {
+        "driver_card": [None] * 5, "certificate": [None] * 3}
+    assert all(doctypes.hits(kind, text) == 0 for kind, texts in ABOUT.items() for text in texts)
+    for kind, texts in ABOUT.items():
+        for text in texts:
+            pages = [{"page": 1, "lines": [], "text": text}]
+            said = extract.describe(pages, [text], [kind])
+            assert (said["type"], said["matches_expected"]) == (None, None), text  # not confirmed, and not denied
+            assert extract.choose([kind, "invoice"], pages, [text]) is None
+    # the name as a title, with what else the paper prints, names it as before
+    assert doctypes.hits("driver_card", PAPERS["driver_card"]) >= 3 and doctypes.hits("certificate", PAPERS["certificate"]) >= 3
+    course = PAPERS["certificate"].replace("Kursus PSV (Kenderaan Perkhidmatan Awam)", "Kursus PSV E-Hailing") + "\nyang diiktiraf oleh APAD"
+    assert doctypes.guess(course) == "certificate"  # a course for e-hailing drivers is not their permit
+    assert doctypes.guess("LOGO    SIJIL KEHADIRAN\ntelah menghadiri Kursus PSV\nNo. Sijil: 17") == "certificate"  # a cell of its own
 
 
 @pytest.mark.parametrize("kind", sorted(PAPERS))

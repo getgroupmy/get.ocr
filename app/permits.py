@@ -98,7 +98,7 @@ _ISSUERS = ((r"agensi\s*pengangkutan\s*awam\s*darat|land\s*public\s*transport\s*
 def is_permit(lines: list[dict]) -> bool:
     """Whether a page is the e-hailing vehicle permit, for naming it: its heading as a line of its
     own with three of the permit's labels under it. A letter about an application for one is not."""
-    heads, below = headings.under(lines, ("permitkenderaanehailing",))
+    heads, below = headings.under(lines, ("permit kenderaan e-hailing",))
     if not heads:
         return False
     text = "\n".join(ln["text"] for ln in below)
@@ -119,7 +119,7 @@ def is_inspection(lines: list[dict]) -> bool:
     vehicle's seventeen-character chassis number with two of the slip's own marks (Puspakom's
     name, "Perakuan" and "Pemeriksaan", the centre's code, what it is valid until, a serial
     number). "Valid until" beside a number plate alone is a season pass, a compound or a voucher."""
-    heads, below = headings.under(lines, ("laporanpemeriksaankenderaan",))
+    heads, below = headings.under(lines, ("laporan pemeriksaan kenderaan",))
     if heads:
         text = "\n".join(ln["text"] for ln in below)
         return sum(1 for name, label in REPORT_LABELS if name != "_" and re.search(label, text, re.I)) >= 3
@@ -191,7 +191,7 @@ REPORT_LABELS = [("report_number", r"no\.?\s*keputusan"), ("owner_name", r"\bpem
 INSPECTION_LAYOUTS = {"inspection_report": "Puspakom inspection report (Laporan Pemeriksaan Kenderaan)",
                       "inspection_windscreen_slip": "Puspakom inspection certificate for the windscreen (Perakuan "
                                                     "Pemeriksaan)"}
-_REPORT_TITLE = ("laporanpemeriksaankenderaan",)
+_REPORT_TITLE = ("laporan pemeriksaan kenderaan",)
 
 
 def _is_report(lines: list[dict], whole: str) -> bool:
