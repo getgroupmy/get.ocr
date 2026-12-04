@@ -671,6 +671,8 @@ def _order_marks(fields: dict, pages: list[dict], rows: Optional[list] = None) -
                 break
         for k in own:
             item["struck"] = item["struck"] or bool(lines[k].get("struck"))
+            if lines[k].get("quantity_unsure"):
+                item["quantity"] = None  # a stroke hides it and the slip's clean digits do not tell it: what the text says is a guess
             if item["ticked"] is None:
                 item["ticked"] = ticks.get(tuple(spans[k]))
 
@@ -1444,7 +1446,7 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         bad_dates = []
         fields = _clean(form["fields"], ORDER_SCHEMA, bad_dates)
         _order_marks(fields, read_from, form.get("rows"))  # the pages the way up they were read: the rows' places are theirs
-        r = {"document_type": kind, "fields": fields, "checks": order_checks(fields), "attempts": 0, "bad_dates": bad_dates,
+        r = {"document_type": kind, "fields": fields, "checks": order_checks(fields) + form.get("checks", []), "attempts": 0, "bad_dates": bad_dates,
              "truncated": False, "list_key": "items", "repaired": 0, "method": "labels", "dates": ()}
     elif form is not None:
         # a form this service knows: each value is taken from its place on the page, no model is asked
