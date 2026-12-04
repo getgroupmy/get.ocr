@@ -44,7 +44,8 @@ _OTHER = re.compile(r"insur|takaful|polis[iy]\b|schedule|jadual", re.I)
 # label -> the field, or the two fields of a line that carries two values
 LABELS = [
     (r"(?:n[oö0]\.?\s*)?c[h]?as+is\s*/\s*(?:n[oö0]\.?\s*)?enjin", ("chassis_number", "engine_number")),
-    (r"buatan\s*/\s*nama\s*model", ("make", "model")),
+    # its first word may be misread ("Buatn / Nama Model"): the stroke and "Nama Model" after it say it is this label
+    (r"(?:buatan|[a-z]\w{3,6})\s*/\s*nama\s*model", ("make", "model")),
     (r"jenis\s*badan\s*/\s*tahun\s*dibuat", ("body_type", "year_made")),
     (r"n[oö0]\.?\s*pendaftaran", "plate_number"),
     (r"[nñ][oö0]\.?\s*[il1]\s*d\b", "owner_id_number"),
@@ -572,7 +573,10 @@ def _numbers(value: str, loose: bool = False) -> Optional[tuple]:
         return None
     a, b = m.group("a"), m.group("b")
     head = value.strip()[:m.start()].strip()
-    if head and not (head.startswith("/") or head.endswith((":", ";")) or (loose and re.match(r"\W*n[o0]\b", head, re.I))):
+    # or it is the label's second half, its stroke misread as a letter or a digit and run into it ("1No. Enjin")
+    second = re.fullmatch(r"[/1lI|]?\s*n[oö0]\.?\s*enj\w{1,3}\W*", head, re.I)
+    if head and not (head.startswith("/") or head.endswith((":", ";")) or second
+                     or (loose and re.match(r"\W*n[o0]\b", head, re.I))):
         return None
     if len(re.findall(r"[A-Z]", a, re.I)) < 2 or len(re.findall(r"\d", a)) < 3 or not re.search(r"\d", b):
         return None
@@ -746,6 +750,22 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
         m = re.fullmatch(r"(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*(\d{4})", fields[name] or "")
         if m:
             fields[name] = f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
+    # a plate is letters and at most four digits, never a stop between letters: "NO.SIRI1234567" beside the plate's label
+    # is the card's serial, its label misread and run into its seven digits. Out of that shape the plate is the first
+    # piece that has it, or none
+    plate = fields["plate_number"]
+    if plate and re.search(r"\.|\d{5}", re.sub(r"[\s\-]", "", plate)):
+        number = re.search(r"(?:^|\s)[A-Za-z]{1,3}\.?\s*[A-Za-z]{3,5}\s*(\d{7})$", plate)
+        if number and fields["certificate_serial"] is None:
+            fields["certificate_serial"], sure["certificate_serial"] = number.group(1), sure.get("plate_number", 1.0)
+        first = re.match(r"([A-Z]{1,3}\s?\d{1,4}\s?[A-Z]?)\s", plate)
+        fields["plate_number"] = first.group(1) if first else None
+        if not first:
+            sure.pop("plate_number", None)
+    # a company's name with its registration number run onto its end ("... SDN BHD 123456-A"): the number is the owner's
+    owner = re.fullmatch(r"(?P<name>.+?)\s*[(\[]?(?:(?:[A-Z]{2,3})?\d{1,7}\s?-\s?[A-Z]|(?:19|20)\d{10})[)\]]?", fields["owner_name"] or "")
+    if owner and _COMPANY_NAME.search(owner.group("name")):
+        fields["owner_name"] = owner.group("name")
     for name in ("plate_number", "chassis_number", "engine_number", "owner_id_number"):
         if fields[name]:
             fields[name] = re.sub(r"[\s\-]" if name == "plate_number" else r"\s", "", fields[name]).upper()

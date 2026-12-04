@@ -525,3 +525,45 @@ def test_a_number_with_a_trailing_letter_beside_a_person_s_name_is_not_a_company
 def test_a_bare_number_after_the_financier_s_name_is_the_claim_s_number():
     assert claim_of(old_card(claim=(f"HAKMILIK DITUNTUT OLEH :{NORTHWIND} 1234567",))) == (NORTHWIND, False)
     assert claim_of(old_card(claim=("HAKMILIK DITUNTUT OLEH :BANK RAKYAT 1954",))) == ("BANK RAKYAT 1954", False)
+
+
+# --- fifth round: what the merged reader still gets wrong on real certificates (made-up values) -------
+def test_the_serial_s_line_beside_the_plate_s_label_is_no_plate():
+    # the plate's value not read; the card's serial, its label misread and run into its seven digits, on the plate's row
+    for serial in ("NO.SIRI1234567", "Na.Sirl 1234567"):
+        lines = without(old_card(), "No.Siri 7654321", "NO. PENDAFTARAN:BKV8821") \
+            + [_tall("NO. PENDAFTARAN", 158, 297), _tall(serial, 1385, 300)]
+        f = fields(lines)
+        assert (f["plate_number"], f["certificate_serial"], f["owner_name"]) == (None, "1234567", "SITI BINTI OMAR"), serial
+    # beside a plate that was read, the plate is kept and the serial taken
+    table = [("No. Pendaftaran", ": WXY1234", "NO.SIRI1234567") if t.startswith("No. Pendaftaran") else t for t in CERTIFICATE]
+    f = extract.FORMS["vehicle_registration"]([page(cells(table))])["fields"]
+    assert (f["plate_number"], f["certificate_serial"]) == ("WXY1234", "1234567")
+
+
+def test_a_plate_glued_to_another_value_is_held_to_a_plate_s_shape():
+    for value, plate in ((": WXY12345ABCD6789", None), (": WXY1234 5ABCD6789", "WXY1234")):
+        table = [("No. Pendaftaran", value) if t.startswith("No. Pendaftaran") else t for t in CERTIFICATE]
+        f = extract.FORMS["vehicle_registration"]([page(cells(table))])["fields"]
+        assert (f["plate_number"], f["owner_name"], f["chassis_number"]) == (plate, "AHMAD BIN ALI", "PM2B301S009912345"), value
+    # a plate of the special series keeps its shape
+    table = [("No. Pendaftaran", ": PUTRAJAYA 1234") if t.startswith("No. Pendaftaran") else t for t in CERTIFICATE]
+    assert extract.FORMS["vehicle_registration"]([page(cells(table))])["fields"]["plate_number"] == "PUTRAJAYA1234"
+
+
+def test_a_company_s_number_after_its_name_is_cut_off_not_the_name_dropped():
+    f = certificate(owner="NORTHWIND LOGISTICS SDN BHD 123456-A")
+    assert (f["owner_name"], f["plate_number"]) == ("NORTHWIND LOGISTICS SDN BHD", "WXY1234")
+    assert certificate(owner="AHMAD BIN ALI")["owner_name"] == "AHMAD BIN ALI"
+
+
+def test_a_make_and_model_beside_their_label_whose_first_word_was_misread_are_split():
+    for value, make, model in (("PERODUA / MYVI 1.5 AV", "PERODUA", "MYVI 1.5 AV"), ("BMW X 5 / SERIES)", "BMW X 5", "SERIES)")):
+        f = two_on_a_line("No. Chasis / No. Enjin", ": PM2BB3012SG123456 / K32A12345678", ("Buatn / Nama Model", value))["fields"]
+        assert (f["make"], f["model"], f["chassis_number"]) == (make, model, "PM2BB3012SG123456"), value
+
+
+def test_a_chassis_and_engine_number_behind_a_label_whose_stroke_was_read_as_a_digit_are_split():
+    # "No. Chasis/No. Enjin" read as "No. Chasis 1No. Enjin", the two numbers beside it with no space at their stroke
+    f = two_on_a_line("No. Chasis 1No. Enjin", "PM2BB3012SG123456/K32A12A")["fields"]
+    assert (f["chassis_number"], f["engine_number"], f["make"], f["model"]) == ("PM2BB3012SG123456", "K32A12A", "PERODUA", "MYVI 1.5 AV")
