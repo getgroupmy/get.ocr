@@ -1830,3 +1830,36 @@ def test_one_clients_record_is_not_shown_to_another(client, api_key, need_engine
     assert client.get("/v1/documents", headers=other).json() == {"documents": []}
     assert client.get("/v1/documents?external_ref=only-mine", headers=other).json() == {"documents": []}
     assert client.get("/v1/documents").status_code in (401, 403) and client.get("/admin/api/documents").status_code == 401
+
+
+def test_the_dots_of_an_order_slips_date_and_time_are_no_price():
+    """A till that writes "12.30 PM" or "24.11.2026" prints no amount of money for that; a price beside them still makes a bill."""
+    from app import orders
+
+    def lines(rows):
+        return [_at(text, 60, 40 + 50 * n) for n, text in enumerate(rows)]
+
+    for date, time in (("24/11/2026", "12.30 PM"), ("24/11/2026", "1.05PM"), ("24.11.2026", "12:30"), ("24.11.2026", "12.30")):
+        rows = ["ORDER LIST", "Table No: 12", "Date: " + date, "Time: " + time, "Qty Item", "2 NASI LEMAK", "1 TEH TARIK", "END"]
+        out = orders.parse([{"page": 1, "lines": lines(rows)}])
+        assert out and (out["fields"]["table"], out["fields"]["date"]) == ("12", "2026-11-24"), rows
+        assert [i["name"] for i in out["fields"]["items"]] == ["NASI LEMAK", "TEH TARIK"], rows
+        text = "\n".join(rows)
+        assert extract.identify([{"page": 1, "lines": lines(rows)}], [text]) == "order" and extract.guess_type(text) == "order", rows
+        assert extract._titled(text) == "order", rows
+    # the same slip with a price on it is still a bill, however its date and time are written
+    priced = ["ORDER LIST", "Table No: 12", "Date: 24.11.2026", "Time: 12.30 PM", "2 NASI LEMAK 12.50", "1 TEH TARIK"]
+    assert orders.parse([{"page": 1, "lines": lines(priced)}]) is None
+    assert extract._titled("\n".join(priced)) is None and extract.guess_type("\n".join(priced)) != "order"
+    assert orders.priced("2 NASI LEMAK 12.30") and orders.priced("Total 24.50") and not orders.priced("Date: 24.11.2026 12.30")
+    # a quantity and a price joined by a dash or a slash ("2-8.50", "3/12.50") is no date, and is still a price
+    for row in ("TEH TARIK 1 - 2.80", "NASI LEMAK 2-8.50", "KOPI 1/2.50", "PROMO 2/9.90", "2 / 12.50", "Table 5 - 2.50"):
+        assert orders.priced(row), row
+    for row in ("24.11.26 9.45 am", "24-11-2026 12.30 P.M.", "3 Dec 2026 7.05 PM", "03.12.2026 23.15"):
+        assert not orders.priced(row), row
+    for rows in (["ORDER LIST", "Table No: 5", "NASI LEMAK 2-8.50", "TEH O 1-1.80", "END"],
+                 ["ORDER LIST", "Table No: 5", "Qty Item", "SET A 3/12.50", "SET B 2-12.50", "END"]):
+        text = "\n".join(rows)
+        assert orders.parse([{"page": 1, "lines": lines(rows)}]) is None, rows
+        assert extract._titled(text) is None and extract.guess_type(text) != "order", rows
+        assert extract.identify([{"page": 1, "lines": lines(rows)}], [text]) != "order", rows

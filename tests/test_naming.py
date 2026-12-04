@@ -399,3 +399,22 @@ def test_old_lines_go_when_a_time_is_set_for_them(client, api_key, need_engine, 
     monkeypatch.setattr(get_settings(), "record_days", 30)
     service.housekeeping()
     assert client.get("/v1/documents?external_ref=aged", headers=api_key).json() == {"documents": []}
+
+
+def test_an_order_list_given_as_text_alone_is_read_as_an_order_by_its_heading(monkeypatch):
+    """Text without places (a vision model's): identify names it by its heading, and run(auto) reads it as that too."""
+    called = []
+    monkeypatch.setattr(extract, "_order", lambda pages, texts: called.append("order") or {
+        "document_type": "order", "fields": {"items": []}, "checks": [], "attempts": 1, "bad_dates": [], "truncated": False,
+        "list_key": "items", "repaired": 0})
+    monkeypatch.setattr(extract, "_sale", lambda *a, **k: called.append("sale") or 1 / 0)
+    for title in ("ORDER LIST", "KITCHEN COPY", "ORDER CHIT", "KOT", "CAPTAIN ORDER", "PESANAN DAPUR", "ORDER TICKET"):
+        text = title + "\nTable: 5\n2 NASI LEMAK\n1 TEH TARIK\nEND"
+        bare = [{"page": 1, "lines": [], "text": text}]
+        assert extract.identify(bare, [text]) == "order", title
+        called.clear()
+        extract.run(bare, [text], "auto")
+        assert called == ["order"], title
+    # the same words in a sentence, or under a heading of a bill with prices, name no order
+    assert extract._titled("Please send the kitchen copy of the order to the office before noon.") is None
+    assert extract._titled("KITCHEN COPY\nTable: 5\n2 NASI LEMAK 12.50") is None
