@@ -305,6 +305,96 @@ def test_a_small_number_the_model_gives_has_a_place_only_where_the_page_says_wha
     assert set(extract.ground(dict(GIVEN, ncd_percent=None), None, [page(cells(NOTE))], placed=True)[1]) >= {"seating_capacity", "year_made"}
 
 
+def _placed_on(fields, lines, **kw):
+    """The line of `lines` each field of `fields` is given a place on, by its text."""
+    at = cells(lines)
+    _, sources = extract.ground(fields, None, [page(at)], **kw)
+    return {k: next(ln["text"] for ln in at if ln["box"] == s["box"]) for k, s in sources.items()}
+
+
+def test_a_time_is_not_an_amount_that_shows_a_small_number():
+    assert _placed_on({"seating_capacity": 5}, ["Office hours 8:00am - 5:00pm", "Seating Capacity: 5"]) \
+        == {"seating_capacity": "Seating Capacity: 5"}
+    assert _placed_on({"seating_capacity": 5}, ["Office hours 8:00am - 5:00pm"]) == {}
+    assert _placed_on({"stamp_duty": 5}, ["Counter 5-00", "Stamp Duty 5.00"]) == {"stamp_duty": "Stamp Duty 5.00"}
+
+
+def test_a_fee_of_the_same_figure_does_not_show_a_count_or_a_percent():
+    assert _placed_on({"seating_capacity": 5}, ["Stamp Duty 5.00", "Seating Capacity: 5"]) \
+        == {"seating_capacity": "Seating Capacity: 5"}
+    assert _placed_on({"ncd_percent": 25}, ["Service Tax 25.00", "NCD: 25%"]) == {"ncd_percent": "NCD: 25%"}
+    assert _placed_on({"ncd_percent": 25}, ["Service Tax 25.00"]) == {}
+    # a count printed as an amount on its own line still counts, and so does any other field's amount
+    assert _placed_on({"ncd_percent": 25}, ["NCD 25.00 %"]) == {"ncd_percent": "NCD 25.00 %"}
+    assert _placed_on({"stamp_duty": 10}, ["Stamp Duty 10.00"]) == {"stamp_duty": "Stamp Duty 10.00"}
+
+
+def test_a_year_in_a_date_written_with_a_months_name_is_not_the_year_made():
+    for date_line in ("Date of Registration 12 MAR 2019", "Tarikh Daftar 1 Januari 2019", "Issued: Mar. 2019"):
+        assert _placed_on({"year_made": 2019}, [date_line, "Year of Manufacture: 2018"]) == {}, date_line
+    assert _placed_on({"year_made": 2019}, ["Date of Registration 12 MAR 2019", "Year of Manufacture: 2019"]) \
+        == {"year_made": "Year of Manufacture: 2019"}
+    assert _placed_on({"year_made": 2019}, ["Tahun Dibuat: MAC 2019"]) == {"year_made": "Tahun Dibuat: MAC 2019"}
+    assert _placed_on({"sum_insured": 2000}, ["Sum Insured 2000"]) == {"sum_insured": "Sum Insured 2000"}
+
+
+def test_another_fields_label_does_not_name_a_count():
+    assert _placed_on({"seating_capacity": 5}, ["Engine Capacity: 5 L", "Seating Capacity: 7"]) == {}
+    assert _placed_on({"year_made": 2}, ["Made in: 2 plants"]) == {}
+    assert _placed_on({"ncd_percent": 25}, ["Discount Percent 25"]) == {}
+    assert _placed_on({"seating_capacity": 5}, ["Engine Capacity: 5 L", "Seating Capacity: 5"]) \
+        == {"seating_capacity": "Seating Capacity: 5"}
+    assert _placed_on({"guests": 2}, ["Guests: 2"]) == {"guests": "Guests: 2"}
+
+
+def test_short_or_empty_text_is_not_its_own_proof():
+    assert _placed_on({"seats": "5"}, ["No 5 Jalan Mawar", "Seats: 5"]) == {"seats": "Seats: 5"}
+    assert _placed_on({"x": "-"}, ["Lot 5, Taman Seri", "Other"]) == {}
+    assert _placed_on({"cls": "B2"}, ["Ref AB2X9", "Class: B2"]) == {"cls": "Class: B2"}
+    assert _placed_on({"insured_name": "AHMAD BIN ALI"}, ["Insured : AHMAD BIN ALI"]) == {"insured_name": "Insured : AHMAD BIN ALI"}
+
+
+def test_a_figure_with_a_leading_zero_is_placed_as_text():
+    assert _placed_on({"owner_id_number": "050505015432"}, ["No. K/P : 050505015432"]) \
+        == {"owner_id_number": "No. K/P : 050505015432"}
+    assert _placed_on({"postcode": "01000"}, ["Poskod : 01000"]) == {"postcode": "Poskod : 01000"}
+    assert _placed_on({"phone": "0123456789"}, ["Tel : 0123456789"]) == {"phone": "Tel : 0123456789"}
+    assert _placed_on({"account_number": "0012345678"}, ["Account No 0012345678"]) \
+        == {"account_number": "Account No 0012345678"}
+    assert _placed_on({"seating_capacity": "05"}, ["No 05 Jalan Mawar", "Seating Capacity : 05"]) \
+        == {"seating_capacity": "Seating Capacity : 05"}
+    assert _placed_on({"seating_capacity": "05"}, ["No 05 Jalan Mawar"]) == {}
+    # without a leading zero a figure is still a number: a seat count is not in an address
+    assert _placed_on({"seating_capacity": "5"}, ["No 5 Jalan Mawar"]) == {}
+
+
+def test_a_year_in_other_dates_with_a_months_name_is_not_the_year_made():
+    for date_line in ("Date 12-MAR-2019", "Date 12/MAR/2019", "Issued 2019-MAR-12", "Issued March 12, 2019",
+                      "Tarikh 12 Mac, 2019"):
+        assert _placed_on({"year_made": 2019}, [date_line, "Year of Manufacture: 2018"]) == {}, date_line
+    assert _placed_on({"year_made": 2019}, ["Date 12-MAR-2019", "Year of Manufacture: 2019"]) \
+        == {"year_made": "Year of Manufacture: 2019"}
+    # a word that only starts like a month is no date
+    assert _placed_on({"model_year": 2019}, ["Model Year 2019 Mark II"]) == {"model_year": "Model Year 2019 Mark II"}
+
+
+def test_a_fee_of_the_same_figure_does_not_show_any_count():
+    assert _placed_on({"seats": 5}, ["Stamp Duty 5.00", "Seats: 5"]) == {"seats": "Seats: 5"}
+    assert _placed_on({"passenger_count": 3}, ["Admin Fee 3.00", "Passenger Count: 3"]) \
+        == {"passenger_count": "Passenger Count: 3"}
+    assert _placed_on({"seats": 5}, ["Stamp Duty 5.00"]) == {}
+    # a field that is not a count keeps its amount, even where its name has "count" inside a word
+    assert _placed_on({"discount": 5}, ["Less 5.00"]) == {"discount": "Less 5.00"}
+    assert _placed_on({"account_fee": 5}, ["Charges 5.00"]) == {"account_fee": "Charges 5.00"}
+
+
+def test_a_value_read_off_the_form_is_placed_on_its_own_line_first():
+    lines = ["Chassis PM2E5XXX", "Seating Capacity: 5"]
+    assert _placed_on({"seating_capacity": 5}, lines, placed=True) == {"seating_capacity": "Seating Capacity: 5"}
+    # with no line that shows it as the field's own, it is still where the page first holds it
+    assert _placed_on({"seating_capacity": 5}, ["Chassis PM2E5XXX", "Other"], placed=True) == {"seating_capacity": "Chassis PM2E5XXX"}
+
+
 def test_what_the_model_cannot_have_read_off_a_page_is_not_said_to_be_well_backed(fake_model):  # noqa: F811
     answers, _ = fake_model
     answers.append(dict(GIVEN, financier_name="NORTHWIND GENERAL INSURANCE BERHAD"))
