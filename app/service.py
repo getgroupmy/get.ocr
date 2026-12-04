@@ -14,7 +14,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from . import codes, crypto, engine, extract, gaps, jawi, lists, marks, scripts, signatures, storage, vision, webhooks
+from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, scripts, signatures, storage, vision, webhooks
 from .config import get_settings
 from .db import ApiClient, Correction, DocumentRecord, Job, Route, Seen, Usage, session_scope, utcnow
 from .documents import Document, parse_pages
@@ -119,7 +119,12 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                             if page.text_lines is not None:
                                 lines = lines + [{**a, "added": True} for a in added]
             else:
-                lines, upright, turned = engine.read_upright(page.image, script)
+                # told it is a card, and asked for its text only: its lines are looked for on a smaller copy
+                as_card = engine.read_card(page.image) if not script and not options.get("extract") \
+                    and hints.is_card(options.get("hint")) else None
+                if as_card is not None:
+                    out["read_as"] = "card"
+                lines, upright, turned = as_card or engine.read_upright(page.image, script)
                 if turned:  # the page lay on its side: positions are given on the page turned upright
                     page.image = upright
                     out.update(width=upright.shape[1], height=upright.shape[0], rotated=turned)
@@ -172,11 +177,15 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
             pages.append(out)
         named = None if glm and options.get("task") in ("table", "formula", "seal", "chart") else extract.identify(
             seen, [engine.layout_columns(p["lines"]) if p["lines"] else p["text"] for p in seen])
+        layout = extract.layout_of(named, seen)
         return {
             **({"naming_pages": seen} if options.get("naming_pages") else {}),  # for extract_fields only, which takes it out
             # what kind of document this is, worked out from the reading itself (None: not recognised)
             "document_type": named,
             "document_label": extract.label(named),
+            # which version or layout of that kind, where the page shows it (None: it does not, or the kind has one only)
+            "document_layout": layout,
+            "document_layout_label": extract.layout_label(named, layout),
             "engine": vision.model(reader) if glm else engine.NAME + "+" + (jawi.NAME if script == "jawi" else "scripts" if script == "detect" else scripts.name(script)) if script
             else engine.NAME,
             "kind": doc.kind,
@@ -213,7 +222,9 @@ def table_grids(data: bytes, options: dict, max_pages: int) -> dict:
             raise ApiError(422, "no_table", "no table was found on the page(s)")
         first = found[0]
         named = extract.identify(seen, [engine.layout_columns(p["lines"]) for p in seen])
+        layout = extract.layout_of(named, seen)
         return {"document_type": "table_grid", "identified_type": named, "document_label": extract.label(named),
+                "document_layout": layout, "document_layout_label": extract.layout_label(named, layout),
                 "fields": {"html": first["html"], "merged_cells": first["merged_cells"], "cells": first["cells"],
                            "other_tables": found[1:], "grid": [{f"c{i + 1}": v for i, v in enumerate(row)} for row in first["grid"]]},
                 "checks": [], "checks_passed": None, "not_found_in_text": [], "unreadable_dates": [], "sources": {},
@@ -279,7 +290,10 @@ def name_document(doc: dict, pages: list, texts: list, identified=_UNSET) -> dic
     fields were read as. The document's name is the form the pages show it to be; else the kind
     its fields were read as; else the kind its heading names. Where the name is not
     `document_type` (a type that is a way of reading, a form read as something else, an extraction
-    that failed), it is given as `identified_type`; `document_label` says it as people do."""
+    that failed), it is given as `identified_type`; `document_label` says it as people do.
+
+    `document_layout` says which version or layout of the named kind the document is, where the
+    pages themselves show it (extract.layout_of); `document_layout_label` says it as people do."""
     read_as = doc.get("document_type")
     read_as = None if read_as in NOT_A_KIND else read_as
     form, _ = extract.name_form(pages)  # a form is what it is, whatever it was read as
@@ -287,6 +301,9 @@ def name_document(doc: dict, pages: list, texts: list, identified=_UNSET) -> dic
     if kind != doc.get("document_type"):
         doc["identified_type"] = kind
     doc["document_label"] = extract.label(kind)
+    layout = extract.layout_of(kind, pages)
+    doc["document_layout"] = layout
+    doc["document_layout_label"] = extract.layout_label(kind, layout)
     return doc
 
 
