@@ -389,7 +389,8 @@ def ground(fields: dict, list_key: Optional[str], pages: list[dict], check_rows:
         return None
 
     for key, value in fields.items():
-        if value is None or isinstance(value, (list, dict)) or key in (list_key, "document_type", "currency", *dates) \
+        # a true or false is worked out from the page (a date that has passed, a stamp over a row), not printed on it
+        if value is None or isinstance(value, (bool, list, dict)) or key in (list_key, "document_type", "currency", *dates) \
                 or "date" in key \
                 or key.startswith("period_"):
             continue
@@ -617,6 +618,8 @@ def catalogue() -> list[dict]:
     out.append({"type": "table_grid", "label": "A table with merged cells (structure model, pictures only)",
                 "fields": ["html", "cells", "merged_cells"], "rows": "grid", "checks": []})
     out.append({"type": "custom", "label": "My own list of fields", "fields": [], "rows": None, "checks": []})
+    for entry in out:  # the versions or layouts of a kind that an answer tells apart (`document_layout`): none for most
+        entry["layouts"] = [{"layout": code, "label": text} for code, text in LAYOUTS.get(entry["type"], ({},))[0].items()]
     return out
 
 
@@ -887,10 +890,14 @@ def label(kind: Optional[str]) -> Optional[str]:
 def _own_print(read):  # noqa: ANN001, ANN202
     """A reader by position, given each page's own print only: a stamp or a watermark laid across the page at
     another angle would be taken for a value where it happens to stand (an app's "Registration" for a name).
-    The stamp's own lines are passed beside them (`across`), for a reader that says where a stamp lay."""
+    The stamp's own lines are passed beside them (`across`: the ones the reader of the picture marked; `laid`:
+    every line left out of the page's own print), for a reader that says where a stamp lay or what it says."""
     def own(page: dict) -> dict:
         lines = page.get("lines") or []
-        return {**page, "lines": headings.level(lines), "across": [ln for ln in lines if ln.get("across")]}
+        level = headings.level(lines)
+        kept = {id(ln) for ln in level}
+        return {**page, "lines": level, "across": [ln for ln in lines if ln.get("across")],
+                "laid": [ln for ln in lines if id(ln) not in kept]}
     return lambda pages, *more, **named: read([own(p) for p in pages], *more, **named)
 
 
@@ -898,6 +905,40 @@ FORMS = {kind: _own_print(read) for kind, read in {
     "vehicle_registration": vehicle.parse, "road_tax": roadtax.parse, "vocational_licence": _licence("vocational_licence"),
     "driving_licence": _licence("driving_licence"), "mykad": mykad.parse, "driver_permit": permits.evp,
     "vehicle_inspection": permits.inspection, "motor_insurance": insurance.parse}.items()}
+
+# The kinds that come in more than one version or layout, each with its codes (and what people call them) and
+# what tells which of them a page is. An answer says it as `document_layout`. A code names its kind, so it
+# cannot be taken for another kind's. Every other kind has none: the two designs of the identity card, an old
+# and a new licence card or a cover note and a schedule are not told apart, and are not guessed at.
+LAYOUTS = {"vehicle_registration": (vehicle.LAYOUTS, vehicle.layout), "road_tax": (roadtax.LAYOUTS, roadtax.layout),
+           "vehicle_inspection": (permits.INSPECTION_LAYOUTS, permits.inspection_layout)}
+
+
+def layout_label(kind: Optional[str], layout: Optional[str]) -> Optional[str]:
+    """A layout's name as people say it; None for no layout, or for one the kind does not have."""
+    return LAYOUTS[kind][0].get(layout) if kind in LAYOUTS and layout else None
+
+
+def layout_of(kind: Optional[str], pages: list[dict]) -> Optional[str]:
+    """Which version or layout of its kind a document is, by the pages themselves, however its
+    fields were read. The first of the first three pages that is the form by its own strict test,
+    either way up, says it; None where the kind has no layouts or no page shows one. A paper that
+    was only read as the kind on the caller's word (a look-alike, a page whose heading could not
+    be read) gets none: a code is given on what the page shows, never on what it was read as."""
+    if kind not in LAYOUTS:
+        return None
+    for page in pages[:3]:
+        if not page.get("lines"):
+            continue
+        for lines in (page["lines"], _upside_down([page])[0]["lines"]):
+            if _form_of(lines) != kind:
+                continue
+            try:
+                found = LAYOUTS[kind][1](headings.level(lines))  # the page's own print, as its reader is given it
+            except Exception:  # noqa: BLE001 - saying which layout a document is never fails a reading
+                found = None
+            return found if found in LAYOUTS[kind][0] else None
+    return None
 
 
 def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict] = None,

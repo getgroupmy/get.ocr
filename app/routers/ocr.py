@@ -216,7 +216,8 @@ async def searchable_pdf(request: Request, client: ApiClient = Depends(require_c
 
 @router.get("/types", summary="The kinds of document /v1/extract understands")
 def types(client: ApiClient = Depends(require_client)):
-    """Each kind with its fields, the name of its list of lines, and its checks."""
+    """Each kind with its fields, the name of its list of lines, its checks, and the versions or
+    layouts of it that an answer tells apart as `document_layout` (`layouts`: empty for most kinds)."""
     return {"types": extract.catalogue()}
 
 
@@ -370,6 +371,8 @@ def job_out(job: Job, with_result: bool = True) -> dict:
     if job.status == "completed" and not job.result_purged and isinstance(job.result, dict) and "documents" not in job.result:
         # what the document was found to be, as its result says it (a file that held several names each one there)
         out.update({k: job.result.get(k) for k in ("document_type", "identified_type", "document_label") if k in job.result})
+        # a result kept from before this key existed has none: it is then not known
+        out.update({k: job.result.get(k) for k in ("document_layout", "document_layout_label")})
     if with_result:
         out["result"] = job.result if job.status == "completed" else None
     return out

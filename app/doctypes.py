@@ -45,13 +45,14 @@ DOCS: dict[str, dict] = {
         "Vehicle registration card (VOC, geran)", "a vehicle ownership or registration certificate",
         "plate_number, chassis_number, engine_number, make, model, year_made:n, engine_capacity_cc:n, fuel_type, colour, "
         "owner_name, owner_id_number, owner_address, registration_date:d, ownership_claim, origin_status, usage_class, "
-        "body_type, weights, registration_conditions, certificate_serial, print_date:d, owner_status",
+        "body_type, weights, registration_conditions, certificate_serial, print_date:d, owner_status, seating_capacity:n",
         checks=(("format", "chassis_number", "chassis_number", r"[A-Z0-9]{8,17}", "8 to 17 letters and digits"),),
         words=r"sijil\s*pemilikan\s*kenderaan|vehicle ownership certificate|no\.? ?ch?asis|no\.? ?enjin|chassis no|engine no|"
               r"keupayaan ?enjin|hak milik|kelas ?kegunaan|tarikh ?pendaftaran|bahan ?bakar",
         hints="ownership_claim is the bank or financier with a claim on the vehicle, when one is printed. origin_status is "
               "Status Asal, usage_class is Kelas Kegunaan, body_type is Jenis Badan, weights is B.D.M/B.G.K/BTM as printed, "
-              "certificate_serial is the certificate's own number at the top right."),
+              "certificate_serial is the certificate's own number at the top right. seating_capacity is the number of "
+              "seats, where the paper prints it (the registration card before today's certificate does)."),
     "road_tax": _doc(
         "Road tax (motor vehicle licence)", "a road tax disc or motor vehicle licence receipt",
         "plate_number, owner_name, receipt_number, period_start:d, expiry_date:d, amount:n, currency, "
@@ -62,12 +63,15 @@ DOCS: dict[str, dict] = {
         "Motor insurance cover note or schedule", "a motor insurance or takaful cover note, certificate or policy schedule",
         "insurer_name, policy_number, cover_note_number, insured_name, id_number, plate_number, chassis_number, "
         "engine_number, make_model, cover_type, period_start:d, period_end:d, sum_insured:n, basic_premium:n, "
-        "ncd_percent:n, ncd_amount:n, gross_premium:n, service_tax:n, stamp_duty:n, total_payable:n, currency",
+        "ncd_percent:n, ncd_amount:n, gross_premium:n, service_tax:n, stamp_duty:n, total_payable:n, currency, "
+        "year_made:n, engine_capacity_cc:n, seating_capacity:n, financier_name",
         checks=(("order", "period", "period_start", "period_end"),
                 ("add", "total_payable", ["+gross_premium", "+service_tax", "+stamp_duty"], "total_payable")),
         words=r"cover note|nota perlindungan|sum insured|jumlah diinsuranskan|\bncd\b|no claim discount|policy no|"
               r"certificate of insurance|sijil insurans|takaful|the insured|premium",
-        hints="gross_premium is the premium after the no-claim discount and before tax and stamp duty."),
+        hints="gross_premium is the premium after the no-claim discount and before tax and stamp duty. financier_name is "
+              "the hire purchase owner (the bank or credit company with a claim on the vehicle); null where the paper "
+              "says NIL or N/A."),
     "vehicle_inspection": _doc(
         "Vehicle inspection report", "a vehicle inspection report (for example from Puspakom)",
         "centre_name, report_number, plate_number, chassis_number, inspection_type, inspection_date:d, result, "
@@ -75,12 +79,13 @@ DOCS: dict[str, dict] = {
         "fuel_type, engine_capacity_cc:n, registration_date:d, meter_expiry_date:d, fee:n",
         words=r"puspakom|laporan pemeriksaan|inspection report|pemeriksaan kenderaan|vehicle inspection|lulus|gagal"),
     "driver_permit": _doc(
-        "E-hailing permit or PSV licence", "an e-hailing vehicle permit (EVP) or a vocational driving licence (PSV)",
+        "E-hailing vehicle permit (EVP)", "an e-hailing vehicle permit (EVP) or a vocational driving licence (PSV)",
         "permit_type, permit_number, holder_name, id_number, plate_number, operator_name, issue_date:d, expiry_date:d, "
-        "sub_permit_number, vehicle_type, seating_capacity:n, operator_registration",
+        "sub_permit_number, vehicle_type, seating_capacity:n, operator_registration, issuer_name",
         checks=(("order", "validity", "issue_date", "expiry_date"),),
         words=r"e-?hailing|\bevp\b|\bpsv\b|permit kenderaan|lesen vokasional|vocational licence|\bapad\b",
-        hints="operator_name is the e-hailing company the permit is tied to."),
+        hints="operator_name is the e-hailing company the permit is tied to. issuer_name is the authority that issued "
+              "the permit, as its heading names it."),
     "traffic_summons": _doc(
         "Traffic summons or compound", "a traffic summons, compound notice or parking fine",
         "issuer_name, notice_number, plate_number, offender_name, offence, offence_date:d, offence_time, location, "
@@ -501,12 +506,15 @@ DOCS: dict[str, dict] = {
         "SSM certificate or form", "a companies registry certificate or form: incorporation (Form 9, Section 17), "
         "allotment (Form 24), directors (Form 49), registered address (Form 44), business registration (Form D)",
         "form_type, company_name, registration_number, old_registration_number, date:d, registered_address, "
-        "nature_of_business, expiry_date:d",
+        "nature_of_business, expiry_date:d, company_type, status",
         rows=("people", "name, id_number, role, shares:n, date:d"),
         checks=(("format", "registration_number", "registration_number", r"\d{12}|\d{5,7}-?[A-Z]|[A-Z]{2}\d{7}-?[A-Z]",
                  "a company or business registration number"),),
         words=r"perakuan pemerbadanan|certificate of incorporation|borang (?:9|24|44|49|d)\b|form (?:9|24|44|49|d)\b|"
-              r"seksyen 1[57]|section 1[57]|perakuan pendaftaran|suruhanjaya syarikat"),
+              r"seksyen 1[57]|section 1[57]|perakuan pendaftaran|suruhanjaya syarikat",
+        hints="company_type is the kind of business or company as printed (sole proprietorship, partnership, private "
+              "limited ...); status is its status as the paper prints it (for example AKTIF, EXISTING, TAMAT TEMPOH), "
+              "null where it prints none."),
     "resolution": _doc(
         "Board or members' resolution", "a directors' or members' resolution",
         "company_name, registration_number, resolution_type, date:d, subject, resolved, signatories",
@@ -649,6 +657,42 @@ DOCS: dict[str, dict] = {
         rows=("items", "code, description, unit, system_quantity:n, counted_quantity:n, variance:n"),
         checks=(("sum", "quantity_sum", "items.counted_quantity", "total_quantity"),),
         words=r"stock (?:count|take)|kiraan stok|stok fizikal|physical count|variance|perbezaan|counted by|dikira oleh"),
+    # --- drivers who work for a ride or delivery service ------------------------------------
+    "driver_card": _doc(
+        "E-hailing or taxi driver card (Kad Pemandu)", "a driver's card for e-hailing or taxi work, issued under the land "
+        "public transport agency (APAD) or the commercial vehicle licensing board of Sabah or Sarawak (LPKP)",
+        "card_number, holder_name, id_number, service_type, operator_name, plate_number, issuer_name, issue_date:d, "
+        "expiry_date:d",
+        checks=(("order", "validity", "issue_date", "expiry_date"),),
+        words=r"kad\s*pemandu|driver'?s?\s*card|\blpkp\b|\bapad\b|jenis\s*perkhidmatan|e-?hailing|\bteksi\b",
+        hints="service_type is the service the card is for, as printed (e-hailing, taxi). operator_name is the e-hailing "
+              "or taxi company the driver works with; issuer_name is the authority that issued the card."),
+    "authorisation_letter": _doc(
+        "Authorisation letter (vehicle owner to driver)", "a letter in which a vehicle's owner allows another person to "
+        "drive or use the vehicle",
+        "owner_name, owner_id_number, driver_name, driver_id_number, plate_number, vehicle, purpose, letter_date:d, "
+        "valid_until:d",
+        checks=(("order", "validity", "letter_date", "valid_until"),),
+        words=r"surat\s*kebenaran|letter\s*of\s*authori[sz]ation|authori[sz]ation\s*letter|dengan\s*ini\s*membenarkan|"
+              r"hereby\s*authori[sz]e|memberi\s*kebenaran|kebenaran\s*pemilik|pemilik\s*kenderaan|menggunakan\s*kenderaan|"
+              r"use\s*(?:of\s*)?(?:my|the)\s*vehicle",
+        hints="owner_name is the person or company giving the permission; driver_name is the person allowed to drive. "
+              "vehicle is its make and model as written; purpose is what the permission is for, in a few words "
+              "(for example e-hailing)."),
+    "certificate": _doc(
+        "Certificate (course, medical fitness, good conduct)", "a certificate or report about a person: a course "
+        "certificate (for example the PSV course), a medical examination report on fitness to drive, or a police "
+        "certificate of good conduct",
+        "title, holder_name, id_number, issuer_name, certificate_number, issue_date:d, expiry_date:d, result",
+        checks=(("order", "validity", "issue_date", "expiry_date"),),
+        words=r"sijil\s*(?:kursus|kehadiran|penyertaan|tamat\s*kursus)|certificate\s*of\s*(?:attendance|completion|participation)|"
+              r"kursus\s*(?:psv|gdl|induksi|kenderaan\s*perkhidmatan\s*awam)|telah\s*(?:menghadiri|mengikuti|menamatkan)|"
+              r"has\s*(?:attended|completed)|(?:psv|gdl|induction)\s*course|jpj\s*l\s*2\s*c|jpj\s*l\s*8\s*a|"
+              r"laporan\s*pemeriksaan\s*(?:kesihatan|perubatan)|medical\s*examination|pengamal\s*perubatan|"
+              r"medical\s*practitioner|layak\s*(?:untuk\s*)?memandu|fit\s*to\s*drive|kelakuan\s*baik|good\s*conduct|"
+              r"rekod\s*jenayah|criminal\s*record",
+        hints="title is the certificate's own heading as printed. result is given only for a medical report: fit, unfit "
+              "or temporarily unfit, as the report says; it is null for every other certificate."),
 }
 
 

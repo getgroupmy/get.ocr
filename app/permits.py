@@ -1,10 +1,12 @@
 """Two more vehicle papers read by their labels, with no model asked:
 
 - the e-hailing vehicle permit (Permit Kenderaan E-Hailing, issued by APAD): a label at the left,
-  the value at the right;
+  the value at the right. Its labels are worded in two ways and both are read: as APAD's own
+  permit prints them ("Nombor Pendaftaran Kenderaan", "Tarikh Sahlaku Permit Sehingga") and as
+  an operator's app shows its copy ("No. pendaftaran kenderaan", "Tarikh sahlaku permit");
 - the Puspakom inspection, as the full report (Laporan Pemeriksaan Kenderaan, two columns of
   label and value) and as the windscreen slip (Perakuan Pemeriksaan), which has almost no labels
-  and is read by the shape of what it prints."""
+  and is read by the shape of what it prints. `inspection_layout` says which of the two a page is."""
 from __future__ import annotations
 
 import re
@@ -28,9 +30,12 @@ def _box(line: dict) -> tuple:
 
 
 def _iso(day: str, month: str, year: str) -> Optional[str]:
-    month = month.upper().replace("0", "O")  # 0CT is OCT
-    number = int(month) if month.isdigit() else MONTHS.get(month) or next(
-        (n for m, n in MONTHS.items() if len(m) == 3 and sum(a == b for a, b in zip(m, month)) >= 2 and len(month) == 3), None)
+    if month.isdigit():  # 13/10/2023, as APAD's own permit prints its dates
+        number = int(month)
+    else:
+        month = month.upper().replace("0", "O")  # 0CT is OCT
+        number = MONTHS.get(month) or next(
+            (n for m, n in MONTHS.items() if len(m) == 3 and sum(a == b for a, b in zip(m, month)) >= 2 and len(month) == 3), None)
     try:
         return date(int(year), int(number), int(day)).isoformat() if number else None
     except (ValueError, TypeError):
@@ -77,11 +82,17 @@ def _values(lines: list[dict], labels: list[tuple], width: float) -> dict:
     return out
 
 
-EVP_LABELS = [("holder_name", r"nama\s*pemilik\s*kenderaan"), ("plate_number", r"no\.?\s*pendaftaran\s*kenderaan"),
-              ("seating_capacity", r"muatan\s*tempat\s*duduk"), ("vehicle_type", r"jenis\s*kenderaan"),
+EVP_LABELS = [("holder_name", r"nama\s*pemilik\s*kenderaan"), ("plate_number", r"(?:no\.?|nombor)\s*pendaftaran\s*kenderaan"),
+              ("seating_capacity", r"(?:muatan|bilangan)\s*tempat\s*duduk"), ("vehicle_type", r"jenis\s*kenderaan"),
               ("permit_number", r"no\.?\s*rujukan\s*permit\s*\(?\s*induk\s*\)?"),
               ("sub_permit_number", r"no\.?\s*rujukan\s*permit\s*\(?\s*sub\s*\)?"),
-              ("issue_date", r"tarikh\s*mula\s*permit"), ("expiry_date", r"tarikh\s*sah\s*laku\s*permit")]
+              ("issue_date", r"tarikh\s*mula\s*(?:kuat\s*kuasa\s*)?permit"),
+              ("expiry_date", r"tarikh\s*sah\s*laku\s*permit(?:\s*sehingga)?"),
+              ("id_number", r"nombor\s*mykad\s*/\s*identiti")]
+# who issued the permit, as its header names it: the agency for the peninsula, a board each for Sabah and Sarawak
+_ISSUERS = ((r"agensi\s*pengangkutan\s*awam\s*darat|land\s*public\s*transport\s*agency", "AGENSI PENGANGKUTAN AWAM DARAT"),
+            (r"lembaga\s*pelesenan\s*kenderaan\s*perdagangan\s*sabah", "LEMBAGA PELESENAN KENDERAAN PERDAGANGAN SABAH"),
+            (r"lembaga\s*pelesenan\s*kenderaan\s*perdagangan\s*sarawak", "LEMBAGA PELESENAN KENDERAAN PERDAGANGAN SARAWAK"))
 
 
 def is_permit(lines: list[dict]) -> bool:
@@ -133,6 +144,15 @@ def evp(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
             f[name] = _date(f.get(name) or "")
         if f.get("plate_number"):
             f["plate_number"] = f["plate_number"].replace(" ", "").upper()
+        if f.get("seating_capacity"):  # "4 (Termasuk Pemandu)" is 4
+            seats = re.match(r"\d{1,2}(?!\d)", f["seating_capacity"])
+            f["seating_capacity"] = seats.group(0) if seats else None
+        if f.get("id_number"):
+            number = re.search(r"(?<!\d)\d{6}-?\d{2}-?\d{4}(?!\d)", f["id_number"])
+            f["id_number"] = number.group(0).replace("-", "") if number else None
+        issuer = next((name for pattern, name in _ISSUERS if re.search(pattern, whole, re.I)), None)
+        if issuer:
+            f["issuer_name"] = issuer
         # the operator the permit is tied to stands under its own heading, with its registration number in brackets
         ordered = sorted(lines, key=lambda ln: _box(ln)[1])
         for n, ln in enumerate(ordered):
@@ -156,11 +176,41 @@ REPORT_LABELS = [("report_number", r"no\.?\s*keputusan"), ("owner_name", r"\bpem
                  ("registration_date", r"tarikh\s*pendaftaran"), ("inspection_date", r"tarikh\s*pemeriksaan(?!\s*akhir)"),
                  ("inspection_type", r"jenis\s*pemeriksaan"), ("centre_name", r"kod\s*pusat"),
                  ("expiry_date", r"sah\s*sehingga|valid\s*until|tarikh\s*luput|tarikh\s*tamat"),
-                 ("result", r"keputusan\s*pemeriksaan|status\s*pemeriksaan"),
+                 ("result", r"keputusan\s*pemeriksaan|status\s*pemeriksaan"), ("mileage_km", r"\bodometer\b"),
                  # labels that are only there so their text is not taken for a neighbour's value
                  ("_", r"alamat\s*pemilik|pembawa|no\.?\s*casis\s*treler|[mn]o\.?\s*treler|status\s*pemunya|kadar\s*lkm|"
                        r"tarikh\s*pemeriksaan\s*akhir|kod\s*pelulus|kod\s*pemeriksa|sijil\s*t1|berat\s*\w+\s*muatan|"
                        r"muatan\s*tempat\s*duduk")]
+
+
+# which of the two a page is, as `document_layout` says it
+INSPECTION_LAYOUTS = {"inspection_report": "Puspakom inspection report (Laporan Pemeriksaan Kenderaan)",
+                      "inspection_windscreen_slip": "Puspakom inspection certificate for the windscreen (Perakuan "
+                                                    "Pemeriksaan)"}
+_REPORT_TITLE = ("laporanpemeriksaankenderaan",)
+
+
+def _is_report(lines: list[dict], whole: str) -> bool:
+    """The report, also where a letter of its heading was misread: the slip's reader would take
+    the day of the inspection for the day the report runs out."""
+    return bool(REPORT.search(whole) or headings.under(lines, _REPORT_TITLE)[0])
+
+
+def _is_slip(lines: list[dict], whole: str) -> bool:
+    return bool(_SLIP.search(whole) or (re.search(r"\bPERAKUAN\b", whole) and re.search(r"\bPEMERIKSAAN\b", whole))
+                or is_inspection(lines))
+
+
+def inspection_layout(lines: list[dict]) -> Optional[str]:
+    """Which Puspakom paper a page is, as one of `INSPECTION_LAYOUTS`; None where the page does not
+    show it. The report is said only of a page that is one: its heading as a heading, or its name
+    with three of its labels. A page that merely names the report is read by the report's labels
+    all the same, and is not reported as the report."""
+    whole = " ".join(ln["text"] for ln in lines)
+    if _is_report(lines, whole):
+        labels = sum(1 for name, label in REPORT_LABELS if name != "_" and re.search(label, whole, re.I))
+        return "inspection_report" if labels >= 3 or headings.under(lines, _REPORT_TITLE)[0] else None
+    return "inspection_windscreen_slip" if _is_slip(lines, whole) else None
 
 
 def inspection(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
@@ -171,7 +221,7 @@ def inspection(pages: list[dict], today: Optional[date] = None) -> Optional[dict
         if _OTHER.search(whole):
             continue
         width = page.get("width") or (max(_box(ln)[2] for ln in lines) if lines else 0)
-        if REPORT.search(whole):
+        if _is_report(lines, whole):
             f = {k: v for k, v in _values(lines, REPORT_LABELS, width).items() if k != "_"}
             for name in ("inspection_date", "registration_date", "expiry_date"):
                 if name in f:
@@ -182,11 +232,13 @@ def inspection(pages: list[dict], today: Optional[date] = None) -> Optional[dict
             for name in ("plate_number", "chassis_number", "engine_number"):
                 if f.get(name):
                     f[name] = f[name].replace(" ", "").upper()
+            if "mileage_km" in f:  # "123,456 KM" is 123456; a label with words after it is no reading
+                km = re.match(r"(\d{1,3}(?:[ ,.]\d{3})+|\d{1,7})(?![\d.,]\d)\s*(?:km\b|$)", f["mileage_km"], re.I)
+                f["mileage_km"] = re.sub(r"\D", "", km.group(1)) if km else None
             verdict = re.search(r"\b(LULUS|GAGAL|PASS(?:ED)?|FAIL(?:ED)?)\b", whole.upper())
             if verdict and not f.get("result"):
                 f["result"] = verdict.group(1)
-        elif _SLIP.search(whole) or (re.search(r"\bPERAKUAN\b", whole) and re.search(r"\bPEMERIKSAAN\b", whole)) \
-                or is_inspection(lines):
+        elif _is_slip(lines, whole):
             f = _slip(lines)
         else:
             continue
