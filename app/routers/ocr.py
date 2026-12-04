@@ -94,18 +94,22 @@ def _truthy(v) -> bool:  # noqa: ANN001
 # the options read as text. A JSON body may send one as a number; a list, an object or true is refused, where a
 # hint (document_type, side) or a field this service does not know is passed over whatever it holds
 _TEXT = ("pages", "detail", "engine", "task", "type")
+# the other options that take one value (a switch, or your own id): a list or an object in its place is refused,
+# not turned into text and kept, or read as false
+_ONE = ("external_ref", "pdf_password", "force_ocr", "include_text", "codes", "split", "marks")
 # the options that name several things, which a form may send as the same field more than once
 _LISTS = ("expect", "want")
 _NAMES_TEXT = 2000  # characters in one value of such an option: far more than every kind's name together
 _NAMES = 200        # names in one such option, before any is looked up
 
 
-async def read_fields(request: Request) -> tuple[bytes, dict]:
+async def read_fields(request: Request, not_here=()) -> tuple[bytes, dict]:  # noqa: ANN001
     """(the uploaded file ready to be read, every other option as it was sent), from a multipart form
     or a JSON body with the file in base64. An option that is read as text may be a number in JSON,
     and is then the text it would be in a form; a list, an object or true in its place is refused.
     A protected PDF is opened here with its password, so neither the file as it was sent nor the
-    password is among the options or goes any further."""
+    password is among the options or goes any further. An option named in `not_here` is not
+    checked for one value here: the call refuses it itself, with what to send instead."""
     limit = get_settings().max_upload_bytes
     too_large = ApiError(413, "too_large", f"the file is larger than {get_settings().max_upload_mb} MB")
     ctype = request.headers.get("content-type", "").lower()
@@ -135,6 +139,11 @@ async def read_fields(request: Request) -> tuple[bytes, dict]:
                 fields[name] = repr(value)
             elif value is not None and not isinstance(value, str):
                 raise ApiError(422, "bad_request", f"'{name}' takes text or a number")
+        for name in _ONE:
+            if name in not_here:
+                continue
+            if isinstance(fields.get(name), (list, dict)):
+                raise ApiError(422, "bad_request", f"'{name}' takes one value, not a list or an object")
     elif ctype.startswith("multipart/form-data"):
         try:
             form = await request.form(max_files=1, max_fields=20)
@@ -439,7 +448,7 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
 
     A file longer than this server reads at once is read on its first pages (`pages_read` of
     `page_count`); send `pages` to choose others. `codes` lists the QR codes and barcodes found."""
-    data, fields = await read_fields(request)
+    data, fields = await read_fields(request, not_here=_NOT_HERE)
     for name, instead in _NOT_HERE.items():
         if fields.get(name) not in (None, "", False):
             raise ApiError(422, "bad_request", f"'{name}' is not an option of this call: {instead}")

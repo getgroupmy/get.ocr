@@ -368,8 +368,10 @@ curl -s -X POST $BASE/v1/ocr -H "X-API-Key: $KEY" -F file=@receipt.jpg
 ```
 
 `box` is the line's four corners in pixels of the page as read (`width` × `height`), clockwise
-from the top left. `source` is `ocr`, or `text_layer` for a PDF page read from its own text
-(no `lines` or `confidence` then).
+from the top left. `source` is `ocr`, or `text_layer` for a PDF page read from its own text.
+A `text_layer` page's `confidence` is null, and so is the `confidence` of each of its `lines` that
+is the PDF's own text. A line added from a picture on the page carries `"added": true` and the
+`confidence` the reading gave it. On such a page `width` × `height` and every `box` are in PDF points.
 
 Form fields besides `file`:
 
@@ -1080,7 +1082,8 @@ curl -s -X POST $BASE/v1/analyse -H "X-API-Key: $KEY" -F file=@grant.jpg -F expe
 (The paper is made up, and `fields`, `evidence` and `sources` are shortened.) `POST /v1/analyze` is
 the same call. It takes a form or JSON with the file in base64, as the other calls do. In JSON a
 number is taken as the text it would be in a form (`"pages": 2`); an option sent as an object, or
-a list where one value is meant, is refused (422 `bad_request`).
+a list where one value is meant, is refused (422 `bad_request`). A hint (`document_name`, `side`)
+is the exception: one this service cannot use is ignored, never refused.
 
 | Field | Meaning |
 |---|---|
