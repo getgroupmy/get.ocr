@@ -1050,3 +1050,31 @@ def test_a_layout_is_only_ever_one_the_catalogue_lists(monkeypatch):
         monkeypatch.setitem(extract.LAYOUTS, kind, (codes, lambda lines: "a_code_of_its_own"))
     for kind, made in (("vehicle_registration", cells(CERTIFICATE)), ("road_tax", ROAD_TAX)):
         assert extract.layout_of(kind, [made if isinstance(made, dict) else page(made)]) is None
+
+
+def test_several_kinds_expected_a_payslip_or_a_bill_with_no_heading_is_chosen_by_its_words():
+    """A kind outside the catalogue is chosen by its own words too: a payslip by a payslip's, a utility's
+    bill by a bill's (and only where it prints a word only a utility's bill prints)."""
+    slip = [ln for ln in PAYSLIP_LINES if not ln.startswith("PAYSLIP")]
+    for expect in (["payslip", "utility_bill"], ["utility_bill", "payslip"], ["payslip", "invoice"]):
+        assert extract.choose(expect, [page(cells(slip))], ["\n".join(slip)]) == "payslip", expect
+    bill = [ln for ln in BILL_LINES if ln != "Bil Elektrik"]
+    for expect in (["utility_bill", "payslip"], ["invoice", "utility_bill"]):
+        assert extract.choose(expect, [page(cells(bill))], ["\n".join(bill)]) == "utility_bill", expect
+    # an invoice prints an amount due, a due date and an account number, which a utility's bill prints too: no bill
+    asked = ["ACME SUPPLIES SDN BHD", "Account No: 3301", "Due Date: 30/04/2026", "Amount Due RM 135.54"]
+    assert extract.choose(["utility_bill", "invoice"], [page(cells(asked))], ["\n".join(asked)]) is None
+
+
+def test_choosing_by_words_counts_no_word_in_a_sentence_and_no_deduction_without_pay():
+    """A letter that mentions net pay, EPF and SOCSO in a sentence is no payslip; a bank's lines of salary credits,
+    EPF and SOCSO payments say no pay of a payslip's; a hardware invoice that sells cable per meter is no bill."""
+    letter = ["Dear Sir,", "Your net pay, EPF and SOCSO will be credited as usual.", "Thank you."]
+    assert extract.choose(["payslip", "invoice"], [page(cells(letter))], ["\n".join(letter)]) is None
+    bank = ["SALARY CREDIT", "EPF CONTRIB", "SOCSO", "PCB PAYMENT"]
+    assert extract.choose(["payslip", "receipt"], [page(cells(bank))], ["\n".join(bank)]) is None
+    cable = ["Account No: 3301", "Due Date: 30/04/2026", "Cable 2.5mm per meter 10 x 2.00", "Amount Due RM 20.00"]
+    assert extract.choose(["utility_bill", "invoice"], [page(cells(cable))], ["\n".join(cable)]) is None
+    # a water bill names its meter by number or reading, and is chosen as a bill
+    water = ["Account No: 3301", "Due Date: 30/04/2026", "No. Meter: 12AB3456", "Bacaan Meter 1234", "Amount Due RM 20.00"]
+    assert extract.choose(["utility_bill", "invoice"], [page(cells(water))], ["\n".join(water)]) == "utility_bill"

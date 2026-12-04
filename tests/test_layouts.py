@@ -313,3 +313,45 @@ def test_the_catalogue_lists_the_layouts_of_each_kind(client, api_key):
         "vehicle_registration": [CERT, CARD], "road_tax": [DISC, DIGITAL], "vehicle_inspection": [REPORT_CODE, SLIP_CODE]}
     assert types["road_tax"]["layouts"][1] == {"layout": DIGITAL, "label": roadtax.LAYOUTS[DIGITAL]}
     assert types["driving_licence"]["layouts"] == [] and types["auto"]["layouts"] == [] and types["custom"]["layouts"] == []
+
+
+def test_a_heading_on_the_first_page_names_the_file_before_a_form_behind_it(fake_model):  # noqa: F811
+    """The first of the first pages that says what it is names a file, on /v1/extract as on /v1/ocr and
+    /v1/analyse: an invoice in front of a vehicle's papers is an invoice, with no layout of those papers."""
+    answers, _ = fake_model
+    for behind in (cells(CERTIFICATE), REPORT, SLIP):
+        pages = [page(cells(INVOICE_LINES), 1), wide(behind, 2)]
+        texts = [engine.layout_columns(p["lines"]) for p in pages]
+        assert extract.identify(pages, texts) == "invoice" and extract.describe(pages, texts)["type"] == "invoice"
+        answers.append({**{k: None for k in extract.SALE_SCHEMA["properties"]}, "document_type": "invoice", "line_items": []})
+        doc = service.name_document(extract.run(pages, texts, "auto"), pages, texts)
+        assert (doc["document_type"], doc.get("identified_type"), doc["document_layout"]) == ("invoice", None, None)
+        assert extract.name_form(pages, texts) == (None, False)
+        # the other way round the form in front names it, as before
+        doc = service.name_document({"document_type": "invoice"}, pages[::-1], texts[::-1])
+        assert doc["identified_type"] in ("vehicle_registration", "vehicle_inspection") and doc["document_layout"]
+    # without the texts a form on any of the first pages names it, as before
+    pages = [page(cells(INVOICE_LINES), 1), wide(cells(CERTIFICATE), 2)]
+    assert extract.name_form(pages)[0] == "vehicle_registration"
+
+
+def test_the_receipt_for_a_vehicles_licence_in_front_of_the_disc_leaves_the_disc_to_name_the_file():
+    """A receipt in front of a road tax disc that pays for the vehicle's licence, in whatever wording, does not
+    stop the disc behind it being read: the file is the road tax, with the disc's layout."""
+    variants = (RECEIPT,
+                ["JABATAN PENGANGKUTAN JALAN MALAYSIA", "RESIT RASMI", ("Bayaran", "Lesen Kenderaan Motor (LKM)"), "WXY1234"],
+                ["JABATAN PENGANGKUTAN JALAN MALAYSIA", "RESIT RASMI LESEN KENDERAAN MOTOR", ("No. Resit", "JPJ2026000111"),
+                 "WXY1234", ("Jumlah", "RM 90.00")])
+    for receipt in variants:
+        pages = [wide(cells(receipt), 1), wide(ROAD_TAX, 2)]
+        texts = [engine.layout_columns(p["lines"]) for p in pages]
+        assert extract.name_form(pages, texts) == ("road_tax", False), receipt
+        out = extract.run(pages, texts, "auto")
+        assert (out["document_type"], out["fields"]["plate_number"]) == ("road_tax", "WXY1234"), receipt
+        doc = service.name_document(out, pages, texts)
+        assert (doc["document_type"], doc["document_layout"]) == ("road_tax", DISC), receipt
+    # a shop's receipt in front of the disc names the file as before
+    shop = ["KEDAI RUNCIT MAJU", "RESIT", ("Gula 1kg", "RM 3.00"), ("Jumlah", "RM 3.00")]
+    pages = [wide(cells(shop), 1), wide(ROAD_TAX, 2)]
+    texts = [engine.layout_columns(p["lines"]) for p in pages]
+    assert extract.identify(pages, texts) == "receipt" and extract.name_form(pages, texts) == (None, False)
