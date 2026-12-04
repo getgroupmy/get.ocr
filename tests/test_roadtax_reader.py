@@ -261,3 +261,74 @@ def test_two_pairs_with_the_insurer_named_without_an_insurer_s_word_and_a_line_u
     both = cells(head[:6] + ["WXY1234", "MSIG", ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
                              ("Tarikh Mula", "21/11/2025"), ("Tarikh Luput", "20/11/2026")])
     assert dates(both) == (None, None)
+
+
+# --- what the third check found ------------------------------------------------------------------------------
+SCREEN_HEAD = ["Semakan Lesen", "Kenderaan Motor (LKM)", "Keputusan Carian", ("Nama", "AHMAD BIN ALI"), ("No Kenderaan", "WXY1234")]
+LICENCE_PAIR = [("Tarikh Mula", "21/11/2025"), ("Tarikh Luput", "20/11/2026")]
+
+
+def test_the_licence_s_pair_first_and_the_number_repeated_over_an_insurer_without_an_insurer_s_word_never_gives_the_insurance_s():
+    for heading, insurer in (([], "MSIG"), (["Maklumat LKM"], "MSIG"), ([], "TOKIO MARINE")):
+        lines = cells(SCREEN_HEAD + heading + LICENCE_PAIR + (["Insurans"] if insurer == "TOKIO MARINE" else [])
+                      + ["WXY1234", insurer, ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026")])
+        assert dates(lines) in (("2025-11-21", "2026-11-20"), (None, None)), (heading, insurer)
+    # the insurer's pair first, the number then a line over the licence's own: still the licence's
+    later = cells(SCREEN_HEAD + ["WXY1234", "MSIG", ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
+                                 "WXY1234", "PERODUA MYVI"] + LICENCE_PAIR)
+    assert dates(later) == ("2025-11-21", "2026-11-20")
+
+
+def test_tidak_wrapped_over_the_word_beside_a_label_centred_on_both_still_says_not_in_force():
+    base = cells(SCREEN_HEAD + ["WXY1234", ("Tarikh Mula", "01/03/2026"), ("Tarikh Luput", "28/02/2027")])
+    for label in ("Status LKM", "Status LKM :"):
+        wrapped = base + [_at(label, 50, 554), _at("TIDAK", 560, 540), _at("BERKUATKUASA", 560, 568)]
+        assert status(wrapped) == (False, False), label
+    # on the app's picture of the disc, which ran out before TODAY: not in force, and the check passes
+    assert status(ROAD_TAX + [_at("Status", 400, 902, 40), _at("TIDAK", 760, 880, 40), _at("BERKUATKUASA", 700, 925, 40)]) == (False, True)
+
+
+def test_a_month_and_year_plate_read_on_one_line_with_its_label_keeps_the_screen():
+    for plate in ("JUN 2045", "JUN2045"):
+        rows = [("No Kenderaan : " + plate) if isinstance(r, tuple) and r[0] == "No Kenderaan" else r for r in with_plate(DETAILS, plate)]
+        p = page(cells(rows))
+        assert roadtax.is_disc(p["lines"]) and identified(p["lines"]) == "road_tax", plate
+        assert roadtax.parse([p], today=TODAY)["fields"] == {"plate_number": "JUN2045", "period_start": "2025-11-21",
+                                                             "expiry_date": "2026-11-20", "owner_name": "AHMAD BIN ALI"}, plate
+    # a reminder's month and year with no number label is still no plate
+    assert "plate_number" not in fields(cells(REMINDER))
+
+
+def test_a_status_word_in_the_insurance_s_section_is_not_the_licence_s():
+    insured = cells(DETAILS[:9] + [("Status", "BERKUATKUASA")] + DETAILS[9:])
+    assert status(insured) == (None, None)
+    # under the licence's own pair it is the licence's
+    assert status(cells(DETAILS + [("Status", "BERKUATKUASA")])) == (True, False)
+
+
+def test_a_renewal_slip_with_a_status_row_is_not_the_app():
+    slip = cells(["JABATAN PENGANGKUTAN JALAN MALAYSIA", "SLIP PEMBAHARUAN", "LESEN KENDERAAN MOTOR", ("No. Kenderaan", "WXY1234"),
+                  ("Nama", "AHMAD BIN ALI"), ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"), ("Status", "BERKUATKUASA")])
+    assert roadtax.layout(slip) is None and extract.layout_of("road_tax", [page(slip)]) is None
+    # the app's screen and its picture of the disc keep the word
+    assert roadtax.layout(cells(DETAILS + [("Status", "BERKUATKUASA")])) == DIGITAL
+    assert roadtax.layout(ROAD_TAX + [_at("BERKUATKUASA", 700, 900, 40)]) == DIGITAL
+
+
+# --- a shape of the owner's real screens that the reader stopped reading ----------------------------------------
+def test_the_licence_s_pair_under_the_number_printed_large_is_read_and_the_insurer_s_pair_over_it_is_not():
+    # the insurer's name, its pair, the vehicle's number alone on a line, then the licence's pair; the number is
+    # printed larger than the labels, so its row reaches the row of a date's label beside it
+    rows = SCREEN_HEAD + ["NORTHWIND TAKAFUL MALAYSIA BHD", ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
+                          "WXY1234"] + LICENCE_PAIR
+    for y, height in ((545, 60), (520, 40), (505, 40)):  # reaching down to the licence's "Tarikh Mula", or up to the insurer's "Tarikh Luput"
+        lines = [ln for ln in cells(rows) if not (ln["text"] == "WXY1234" and ln["box"][0][1] > 400)] + [_at("WXY1234", 400, y, height)]
+        out = roadtax.parse([page(lines)], today=TODAY)
+        assert out["fields"] == {"plate_number": "WXY1234", "period_start": "2025-11-21", "expiry_date": "2026-11-20",
+                                 "owner_name": "AHMAD BIN ALI"}, (y, height)
+        assert out["extra"] == {"expired": True} and roadtax.layout(lines) == DIGITAL, (y, height)
+    # a number that is a label's value, beside "No Kenderaan", is still no number of a line of its own: the insurer's
+    # pair under it stays the insurance's
+    labelled = cells(SCREEN_HEAD[:4] + ["NORTHWIND TAKAFUL MALAYSIA BHD", ("Tarikh Mula", "20/11/2025"), ("Tarikh Luput", "19/11/2026"),
+                                        ("No Kenderaan", "WXY1234")] + LICENCE_PAIR)
+    assert dates(labelled) != ("2025-11-20", "2026-11-19")
