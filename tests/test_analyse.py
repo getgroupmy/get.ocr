@@ -687,6 +687,17 @@ def test_what_is_wanted_is_said_with_three_words():
         assert (refused.value.status, refused.value.code) == (422, "bad_want")
 
 
+def _own(lines, tag):
+    """The same picture, with a note in the file that no reader looks at, so its bytes are this test's alone."""
+    import io
+    from PIL import Image, PngImagePlugin
+    info = PngImagePlugin.PngInfo()
+    info.add_text("test", tag)
+    out = io.BytesIO()
+    Image.open(io.BytesIO(synth.image_bytes(lines))).save(out, "PNG", pnginfo=info)
+    return out.getvalue()
+
+
 def send(client, key, lines, path="/v1/analyse", **data):
     picture = lines if isinstance(lines, bytes) else synth.image_bytes(lines)
     return client.post(path, files={"file": ("d.png", picture, "image/png")}, data=data, headers=key)
@@ -868,7 +879,8 @@ def test_the_expected_kinds_and_what_is_wanted_may_be_sent_in_any_of_three_ways(
 # --- through the service, with the reader -----------------------------------------------------------
 def test_one_call_names_a_picture_checks_it_and_reads_it(client, api_key, need_engine, fake_model):  # noqa: F811
     answers, prompts = fake_model
-    r = send(client, api_key, CERTIFICATE, expect="vehicle_registration", external_ref="grant-1")
+    # a picture of its own (other tests send the same lines), so that "seen before" is this test's to say
+    r = send(client, api_key, _own(CERTIFICATE, "one-call"), expect="vehicle_registration", external_ref="grant-1")
     assert r.status_code == 200, r.text
     body = r.json()
     assert list(body) == ["want", "identify", "extract", "engine", "kind", "file", "page_count", "pages_read", "pages", "codes",
@@ -887,7 +899,7 @@ def test_one_call_names_a_picture_checks_it_and_reads_it(client, api_key, need_e
     row = client.get("/v1/documents?external_ref=grant-1", headers=api_key).json()["documents"][0]
     assert (row["document_type"], row["document_label"], row["pages"], row["how"]) == ("vehicle_registration", VEHICLE_LABEL, 1, "sync")
     # the other spelling is the same call; the same file again is said to have come before
-    again = send(client, api_key, CERTIFICATE, path="/v1/analyze", expect="vehicle_registration", want="identify,read").json()
+    again = send(client, api_key, _own(CERTIFICATE, "one-call"), path="/v1/analyze", expect="vehicle_registration", want="identify,read").json()
     assert again["identify"] == body["identify"] and "extract" not in again and again["duplicate_file_first_seen"] is not None
     assert "SIJIL PEMILIKAN KENDERAAN" in again["read"]["text"] and again["read"]["pages"][0]["lines"]
     paths = client.get("/openapi.json").json()["paths"]
