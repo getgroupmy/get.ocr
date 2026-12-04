@@ -79,11 +79,12 @@ DOCS: dict[str, dict] = {
         "fuel_type, engine_capacity_cc:n, registration_date:d, meter_expiry_date:d, fee:n",
         words=r"puspakom|laporan pemeriksaan|inspection report|pemeriksaan kenderaan|vehicle inspection|lulus|gagal"),
     "driver_permit": _doc(
-        "E-hailing vehicle permit (EVP)", "an e-hailing vehicle permit (EVP) or a vocational driving licence (PSV)",
+        "E-hailing vehicle permit (EVP)", "an e-hailing vehicle permit (EVP): the permit of a vehicle, not a driver's "
+        "licence or card",
         "permit_type, permit_number, holder_name, id_number, plate_number, operator_name, issue_date:d, expiry_date:d, "
         "sub_permit_number, vehicle_type, seating_capacity:n, operator_registration, issuer_name",
         checks=(("order", "validity", "issue_date", "expiry_date"),),
-        words=r"e-?hailing|\bevp\b|\bpsv\b|permit kenderaan|lesen vokasional|vocational licence|\bapad\b",
+        words=r"e-?hailing|\bevp\b|permit kenderaan|\bapad\b|pemegang permit|no\.?\s*permit|permit\s*no",
         hints="operator_name is the e-hailing company the permit is tied to. issuer_name is the authority that issued "
               "the permit, as its heading names it."),
     "traffic_summons": _doc(

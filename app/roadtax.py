@@ -70,9 +70,10 @@ def is_disc(lines: list[dict]) -> bool:
     if re.search(r"PERAKUAN\s*PENDAFTARAN|SIJIL\s*PEMILIKAN", whole):  # the certificate prints the licence's rate
         return False
     # the licence as JPJ shows it on a screen, which stands in for the disc: its name, a number plate, when it runs
-    # out. A summons for a licence that ran out prints all three, and is a summons.
+    # out. A summons for a licence that ran out prints all three, and is a summons; so does a receipt for its fee.
     if re.search(r"LESEN\s*KENDERAAN\s*MOTOR", whole) and re.search(r"TARIKH\s*(?:LUPUT|TAMAT)|EXPIRY\s*DATE", whole) \
-            and any(_PLATE.fullmatch(t) and len(t.replace(" ", "")) >= 4 for t in texts) and not _SUMMONS.search(whole):
+            and any(_PLATE.fullmatch(t) and len(t.replace(" ", "")) >= 4 for t in texts) \
+            and not _SUMMONS.search(whole) and not _PAID.search(whole):
         return True
     titled = any(headings.is_title(ln["text"], ("lesenkenderaanmotor",)) for ln in lines)
     large = any(m and m.group(2) in MONTHS for m in (_DAY_MONTH.fullmatch(t) for t in texts)) \

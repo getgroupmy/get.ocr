@@ -331,13 +331,14 @@ On the Mac mini, from `~/get.ocr`:
 ## Integrating (get-ride or any app)
 
 `sdk/get_ocr.ts` is a single-file TypeScript client with no dependencies, for a server that runs
-Deno (Supabase Edge Functions), Node 18+ or Bun: `read`, `extract`, `queue`, `job`, `wait`, `types`,
-`health`, typed results and errors, and `webhookIsGenuine` for the signed webhook. Copy the file in.
+Deno (Supabase Edge Functions), Node 18+ or Bun: `read`, `extract`, `analyse`, `queue`, `job`, `wait`,
+`types`, `health`, typed results and errors, and `webhookIsGenuine` for the signed webhook. Copy the
+file in.
 The reading happens on this service, not in the app: a phone sends its photo to the app's own
 server, and that server calls this with the key.
 
-`examples/client.py` is a small Python client (read, extract, queue, wait, list the kinds, check a
-webhook's signature) to copy into a backend.
+`examples/client.py` is a small Python client (read, extract, analyse, queue, wait, list the kinds,
+check a webhook's signature) to copy into a backend.
 
 Call the API **from your backend**, never from a mobile or web app: the key must stay server-side.
 
@@ -505,7 +506,7 @@ of a number).
 | `road_tax` | Road tax (motor vehicle licence) | `period` |
 | `motor_insurance` | Motor insurance cover note or schedule | `period`, `total_payable` |
 | `vehicle_inspection` | Vehicle inspection report | none |
-| `driver_permit` | E-hailing permit or PSV licence | `validity` |
+| `driver_permit` | E-hailing vehicle permit (EVP) | `validity` |
 | `traffic_summons` | Traffic summons or compound | `dates` |
 | `vehicle_agreement` | Vehicle rental or hire-purchase agreement | `term` |
 | `vehicle_handover` | Vehicle handover or condition checklist | none |
@@ -587,6 +588,9 @@ of a number).
 | `weighbridge_ticket` | Weighbridge ticket | `net_weight` |
 | `gate_pass` | Gate pass | none |
 | `stock_count_sheet` | Stock count sheet | `quantity_sum` |
+| `driver_card` | E-hailing or taxi driver card (Kad Pemandu) | `validity` |
+| `authorisation_letter` | Authorisation letter (vehicle owner to driver) | `validity` |
+| `certificate` | Certificate (course, medical fitness, good conduct) | `validity` |
 
 **The road tax disc (Lesen Kenderaan Motor) and the front of a MyKad are read the same way,**
 by where each value stands and what it looks like, with no model asked. Both are recognised on
@@ -662,6 +666,25 @@ out from the reading itself with no model asked. A name is given only on what a 
   from the standard reader's lines of the same picture; its `table`, `formula`, `seal` and
   `chart` readings are not named.
 
+**Which version of a document it is.** Some kinds come in more than one layout, and an app may
+need to know which it was given (the older registration card prints the seats and a financier's
+claim; today's certificate does not). Beside its name, every answer carries `document_layout` and
+`document_layout_label` (`identify.layout` and `identify.layout_label` in `/v1/analyse`), and
+`GET /v1/types` lists a kind's layouts under `layouts`:
+
+| Kind | `document_layout` | The page |
+|---|---|---|
+| `vehicle_registration` | `vehicle_ownership_certificate` | Today's certificate (Sijil Pemilikan Kenderaan, VOC), on paper or as the MyJPJ app shows it (headed "Vehicle Ownership Certificate") |
+| | `old_vehicle_registration_card` | The registration card issued before it (Perakuan Pendaftaran Kenderaan) |
+| `road_tax` | `road_tax_disc` | The disc (Lesen Kenderaan Motor), on paper or as a picture of it |
+| | `road_tax_digital` | The digital road tax as the MyJPJ app shows it (e-LKM) |
+| `vehicle_inspection` | `inspection_report` | Puspakom's report (Laporan Pemeriksaan Kenderaan) |
+| | `inspection_windscreen_slip` | Puspakom's certificate for the windscreen (Perakuan Pemeriksaan) |
+
+A layout is given only where the page itself shows which it is, and is `null` otherwise: for
+every other kind, for a page that does not say, and for a paper read as a kind on the caller's
+word. A new code may be added to a kind later: treat one you do not know as `null`.
+
 In an extraction `document_type` is, as before, the kind the fields were read as. Where the
 document's name is something else, `identified_type` gives it and `document_label` says it: when
 the type is a way of reading and no kind of document (`custom`, `table`, `table_grid`), when the
@@ -690,6 +713,31 @@ the fields above it gives `origin_status`, `usage_class`, `body_type`, `weights`
 `registration_conditions`, `certificate_serial` and `print_date`. The letter O and the digit 0
 look alike in the certificate's dot print: check an engine or chassis number that could hold
 either. Any other registration document goes to the model as before.
+
+**A ride operator's papers.** The kinds a driver or a vehicle's owner is asked for, under the names
+this service gives them. Two names are easy to cross: **`driver_permit` here is the vehicle's
+e-hailing permit (EVP), not the driver's card.** The driver's card (Kad Pemandu) is `driver_card`.
+
+| The paper | `expect` / `type` | Found by | Read by |
+|---|---|---|---|
+| Vehicle grant (VOC, e-VOC, the older registration card) | `vehicle_registration` | its form | position |
+| Driving licence (Lesen Memandu) | `driving_licence` | its form | position |
+| PSV or GDL licence (Lesen Vokasional) | `vocational_licence` | its form | position |
+| Road tax (the disc, or MyJPJ's e-LKM) | `road_tax` | its form | position |
+| Motor insurance schedule, cover note or e-cover | `motor_insurance` | its form | position, else the model |
+| E-hailing vehicle permit (EVP) | `driver_permit` | its form | position |
+| Driver's card (Kad Pemandu, APAD or LPKP) | `driver_card` | its words | the model |
+| Puspakom report or windscreen slip | `vehicle_inspection` | its form | position |
+| SSM certificate, or a company profile | `ssm_certificate`, `company_profile` | their words | the model |
+| Letter from the vehicle's owner allowing the driver to use it | `authorisation_letter` | its words | the model |
+| Bank statement, or a bank's letter confirming an account | `bank_statement`, `bank_letter` | its heading; its words | a table and the model; the model |
+| Course certificate, medical report, good-conduct certificate | `certificate` | its words | the model |
+
+A slot that takes either of two papers names both: `expect=ssm_certificate,company_profile`. A kind
+found by its form is confirmed or refused on the page's own layout; one found by its words can be
+confirmed and is never refused on them (`matches_expected` is `true` or `null`). Identity papers
+(MyKad, MyPR, MyKAS, a passport) go to get.ekyc, which verifies the person; `mykad` here only reads
+what the card prints.
 
 A new kind is one entry in `app/doctypes.py`: its fields, its table of lines, its checks and the
 words `auto` knows it by.
@@ -963,7 +1011,7 @@ you how far to trust it:
 | `not_found_in_text` | Values the model gave that are not printed in the text, so it invented or altered them. Dates are not looked up, because they are rewritten to `YYYY-MM-DD` |
 | `sources` | For each top-level value, the page and the box of the line it was found on |
 | `model_calls` | 1 per invoice, plus 1 re-reading when a check fails (kept only if fewer checks fail). 1 for a statement read as a table; one per page plus re-readings when the model read it |
-| `read_by` | `table` or `model`, see above |
+| `read_by` | `table` (a statement or a table, by position), `labels` (a form read by where its values stand: no model was asked) or `model` |
 | `balance_columns_swapped` | Statement lines where debit and credit were exchanged because only that fits the printed balance |
 | `truncated` | `true` when the text was longer than the model can take and the end was left out |
 
@@ -972,6 +1020,126 @@ Without it `/v1/extract` answers 503 `extraction_unavailable` for what the model
 reading keeps working, and so do a table and the forms read by position (an identity card, a
 licence, a road tax disc, a vehicle certificate, a permit, an inspection report, a motor insurance
 schedule), which ask no model.
+
+### One call: what a document is, whether it is the one asked for, and what it says
+
+For a slot in an app that takes one kind of paper ("your vehicle's grant"), `POST /v1/analyse`
+reads the file once and answers three questions: what the document is, whether it is what you
+asked your user for, and what it says. It replaces a reading, a look at its `document_type` and a
+second call for the fields.
+
+```bash
+curl -s -X POST $BASE/v1/analyse -H "X-API-Key: $KEY" -F file=@grant.jpg -F expect=vehicle_registration
+```
+
+```json
+{
+  "want": ["identify", "extract"],
+  "identify": {
+    "type": "vehicle_registration", "label": "Vehicle registration card (VOC, geran)",
+    "layout": "vehicle_ownership_certificate",
+    "layout_label": "Vehicle ownership certificate (Sijil Pemilikan Kenderaan, VOC), on paper or as the MyJPJ app shows it",
+    "named_by": "form", "page": 1, "reason": null,
+    "expected": ["vehicle_registration"], "matches_expected": true, "also": []
+  },
+  "extract": {
+    "status": "done", "read_as": "vehicle_registration", "read_by": "labels", "model_calls": 0,
+    "fields": {"plate_number": "WXY1234", "chassis_number": "PM2B301S009912345", "owner_name": "AHMAD BIN ALI"},
+    "checks": [{"name": "chassis_number", "passed": true, "detail": "'PM2B301S009912345' looks like 8 to 17 letters and digits"}],
+    "checks_passed": true, "not_found_in_text": [], "evidence": {"plate_number": "high"}, "sources": {}
+  },
+  "engine": "pp-ocr", "kind": "image", "page_count": 1, "pages_read": 1,
+  "pages": [{"page": 1, "width": 1100, "height": 1400, "source": "ocr", "confidence": 0.9902}],
+  "codes": [], "einvoice": null, "duration_ms": 3736, "duplicate_file_first_seen": null
+}
+```
+
+(The paper is made up, and `fields`, `evidence` and `sources` are shortened.) `POST /v1/analyze` is
+the same call. It takes a form or JSON with the file in base64, as the other calls do.
+
+| Field | Meaning |
+|---|---|
+| `expect` | The kinds the document should be, as `GET /v1/types` names them, at most 10: `expect=driving_licence,vocational_licence`, the field once for each kind, or a JSON list. Left out: nothing is expected |
+| `want` | What to answer with: `identify` (always given), `extract` (the fields) and `read` (the text and lines, as `/v1/ocr` gives them). Sent as `expect` is. Left out: `identify,extract` |
+| `pages`, `force_ocr`, `engine`, `marks`, `pdf_password`, `external_ref` | As on `/v1/ocr` |
+| `detail`, `codes` | Shape the `read` part: `detail=text` leaves its lines out, `codes=true` lists each page's codes with the page |
+
+`type`, `document_type`, `fields`, `split` and `include_text` belong to the other calls and are
+refused here (422 `bad_request`) with what to send instead.
+
+**What an app does with the answer.** Look at `identify.matches_expected` first:
+
+| `matches_expected` | It means | What to do |
+|---|---|---|
+| `true` | The document says it is one of the kinds expected | Take `extract.fields` |
+| `false` | The document says it is another kind: `identify.type` and `identify.label` name it | Tell the user which paper this is and ask for the right one. Its fields were not read (`extract.status` is `skipped`, reason `not_expected`) and no model was asked, so the answer is quick |
+| `null` | The document does not say what it is, or nothing was expected | Not confirmed, which is not the same as wrong. With `identify.reason` `no_text` nothing could be read: ask for a better picture. Otherwise the fields were still read as the kind you expected (`extract.read_as`): have a person look, or ask again |
+
+**How a document is named.** `identify` is worked out from the pages alone, before any field is
+read and without the model: it is the same whatever else you ask for, and the same with the model
+running or not. `named_by` says how the name is known, strongest first:
+
+- `form`: the page is that form by the kind's own test, its heading standing as a heading over
+  what the form prints (the forms read by position: a MyKad, the licences, the road tax, the
+  vehicle certificate, the permit, the inspection papers, a motor insurance schedule). This says
+  that the page shows that form's layout. It does not say that the paper is genuine;
+- `heading`: the title the page carries (an invoice, a receipt, a payslip, a bank statement ...);
+- `words`: no page says what it is, and the text uses that kind's words (three of them at least).
+  Nothing else was checked. A name by words can show that a document is what you expect, and is
+  never taken as proof that it is not: a paper that uses another kind's words answers `null`.
+
+The first of the first three pages that names an expected kind names the file, so the paper may
+come behind a cover page (`page` says which page it was, and `also` lists what the other pages
+are). `layout` and `layout_label` say which version of the kind it is, where the page shows one.
+What a reader makes of a page it was told to read is never evidence of what the page is.
+
+`GET /v1/types` gives for every kind `identified_by`: the ways it can be found (`form`, `heading`,
+`words`). **A kind whose `identified_by` is empty can never be confirmed:** `matches_expected` is
+`null` or `false` for it, never `true`. That is `card_statement`, `ewallet_statement`,
+`supplier_statement`, `contract` and `business_card` today.
+
+**The fields.** `extract` is always an object when the fields were asked for, and its `status` says
+what became of them:
+
+| `status` | Holds | When |
+|---|---|---|
+| `done` | `read_as`, `read_by`, `fields`, `checks`, `checks_passed`, `not_found_in_text`, `evidence`, `sources`, `model_calls` and the rest, as `/v1/extract` gives them | The fields were read. `read_as` is the kind they were read as; only `identify` says what the document is |
+| `skipped` | `reason`: `not_expected` or `cannot_tell_which` | The document says it is another kind than expected; or several kinds were expected and nothing shows which this is |
+| `failed` | `error`, `message`, `retryable` | Nothing to read (`no_text`), or the model was down, busy or too slow. `retryable` true: the same request may work later |
+
+With nothing expected the file is read as `/v1/extract` reads one with `type=auto`. With one kind
+expected it is read as that kind. With several it is read as the one it was found to be, else as
+the one whose reader can read it or whose words it uses, else it is `skipped`. A part that cannot
+be had never fails the call: the answer comes within about 80 seconds (`OCR_ANALYSE_SECONDS`) with
+`identify` whole and the part marked `failed`. A form read by position needs no model and is
+answered in the time of its reading.
+
+**`expect`, `type` and `document_type` are three different things.**
+
+| Option | Call | What it does |
+|---|---|---|
+| `expect` | `/v1/analyse` | Says what the document should be. The service checks it and refuses to read another paper as that kind |
+| `type` | `/v1/extract`, `/v1/jobs` | Says how to read the file, whatever it is. Nothing is checked: a paper sent with `type=road_tax` is read as a road tax. Use it to read a paper on your own word |
+| `document_type` | `/v1/ocr` | A hint from get.ekyc that makes a card's reading faster. It asks for no fields and changes no answer |
+
+A file longer than this server reads at once (`OCR_SYNC_MAX_PAGES`) is read on its first pages:
+`pages_read` of `page_count`. Send `pages` to choose others. Nothing is stored but one line in the
+record of documents read, under what the document was found to be (never what was expected or
+what it was read as). A call whose fields were asked for and could not be had counts as a failed
+request in the usage figures.
+
+From Deno or Node with `sdk/get_ocr.ts`:
+
+```ts
+const a = await ocr.analyse(photo, { expect: ["vehicle_registration"], externalRef: "driver-17/grant" });
+if (a.identify.matches_expected === false) {
+  // "This looks like a " + a.identify.label + ". Please upload your vehicle's grant."
+} else if (a.extract?.status === "done") {
+  // a.extract.fields; with matches_expected null it is not confirmed: have a person look
+} else if (a.extract?.status === "failed" && a.extract.retryable) {
+  // the model was busy: keep the picture and call again later
+}
+```
 
 ### Queue a long PDF
 
@@ -1023,6 +1191,7 @@ Every error is `{"error": "<code>", "message": "<text>"}`.
 | 422 | `bad_file`, `pdf_protected` | Damaged or password-protected PDF |
 | 422 | `too_many_pages` | More pages than the limit; use `pages` or `/v1/jobs` |
 | 422 | `bad_pages`, `bad_detail`, `bad_request` | A field is wrong |
+| 422 | `bad_expect`, `bad_want` | `/v1/analyse`: `expect` names something that is no kind in `GET /v1/types` (or more than 10 kinds), or `want` holds something other than `identify`, `read`, `extract` |
 | 429 | `queue_full` | Too many jobs waiting |
 | 422 | `bad_type`, `no_text` | Unknown `type`, or a document with no readable text to extract from |
 | 502, 504 | `extraction_failed`, `extraction_timeout` | The model gave no usable answer, or took too long |
@@ -1037,7 +1206,9 @@ the NAS: treat a failed call as "no text yet", not as a blocker.
 
 ## Security and privacy
 
-- `POST /v1/ocr` and `POST /v1/extract` keep neither the file nor its text: both exist only in memory during the request.
+- `POST /v1/ocr`, `POST /v1/extract` and `POST /v1/analyse` keep neither the file nor its text: both exist only in
+  memory during the request, whatever the file's size and whether it came in a form or in JSON. A PDF's password
+  is used once to open the file and is passed on to nothing.
 - The record of documents read holds, per document, the time, the client, how it was read, the pages, the kind and
   your `external_ref` if you sent one. No file name, no text. It is not encrypted. A line stays until it is removed
   (`DELETE /v1/documents/{id}`, or with its job), or for `OCR_RECORD_DAYS` days when that is set.

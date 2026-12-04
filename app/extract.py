@@ -9,6 +9,7 @@ from typing import Optional
 
 import json
 import re
+import time
 from datetime import date
 
 from . import doctypes, headings, insurance, licence, llm, mykad, permits, roadtax, statement, tables, vehicle
@@ -438,14 +439,31 @@ def _failed(checks: list[dict]) -> str:
     return "\n".join(f"- {c['name']}: {c['detail']}" for c in checks if c["passed"] is False)
 
 
+def _ask_again(kind_rules: str, schema: dict, text: str, feedback: str, took: float) -> Optional[tuple]:
+    """A second reading, told which checks the first failed; None where there is none to be had. The
+    first answer is a whole answer with a check that failed, so it is never lost to the second try:
+    the model is not asked again when the request has less time left than the first reading took
+    (`took`, in seconds), and a second reading that fails is given up."""
+    left = llm.time_left()
+    if left is not None and left < took:
+        return None
+    try:
+        return _ask(kind_rules, schema, text, feedback)
+    except ApiError:
+        return None
+
+
 def _sale(pages: list[dict], texts: list[str], wanted: str) -> dict:
     limit = get_settings().llm_context * 2  # characters; leaves the model room to answer
     text = "\n\n".join(f"--- page {p['page']} ---\n{t}" for p, t in zip(pages, texts))
     truncated = len(text) > limit
+    began = time.monotonic()
     fields, bad_dates = _ask(_SALE, SALE_SCHEMA, text[:limit])
     checks, attempts = sale_checks(fields), 1
-    if _failed(checks):  # one more reading, told what did not add up; keep it only if it is better
-        again, again_dates = _ask(_SALE, SALE_SCHEMA, text[:limit], _failed(checks))
+    # one more reading, told what did not add up; keep it only if it is better
+    second = _ask_again(_SALE, SALE_SCHEMA, text[:limit], _failed(checks), time.monotonic() - began) if _failed(checks) else None
+    if second:
+        again, again_dates = second
         again_checks, attempts = sale_checks(again), 2
         if sum(c["passed"] is False for c in again_checks) < sum(c["passed"] is False for c in checks):
             fields, bad_dates, checks = again, again_dates, again_checks
@@ -574,10 +592,12 @@ def _simple(kind: str, rules: str, schema: dict, checks, list_key: Optional[str]
     """One reading by the model of the whole document, and one more when a check fails."""
     limit = get_settings().llm_context * 2
     text = "\n\n".join(f"--- page {p['page']} ---\n{t}" for p, t in zip(pages, texts))
+    began = time.monotonic()
     fields, bad_dates = _ask(rules, schema, text[:limit])
     found, attempts = checks(fields), 1
-    if _failed(found):
-        again, again_dates = _ask(rules, schema, text[:limit], _failed(found))
+    second = _ask_again(rules, schema, text[:limit], _failed(found), time.monotonic() - began) if _failed(found) else None
+    if second:
+        again, again_dates = second
         again_checks, attempts = checks(again), 2
         if sum(c["passed"] is False for c in again_checks) < sum(c["passed"] is False for c in found):
             fields, bad_dates, found = again, again_dates, again_checks
@@ -620,6 +640,8 @@ def catalogue() -> list[dict]:
     out.append({"type": "custom", "label": "My own list of fields", "fields": [], "rows": None, "checks": []})
     for entry in out:  # the versions or layouts of a kind that an answer tells apart (`document_layout`): none for most
         entry["layouts"] = [{"layout": code, "label": text} for code, text in LAYOUTS.get(entry["type"], ({},))[0].items()]
+        # how a page can show that it is this kind (POST /v1/analyse): by its form, its heading or its words
+        entry["identified_by"] = identified_by(entry["type"])
     return out
 
 
@@ -673,15 +695,18 @@ def _statement_by_model(pages: list[dict], texts: list[str], owed: bool = False)
         if not text.strip():
             continue
         truncated = truncated or len(text) > limit
+        began = time.monotonic()
         got, dates = _ask(_STATEMENT, STATEMENT_SCHEMA, text[:limit])
-        attempts += 1
+        attempts, took = attempts + 1, time.monotonic() - began
         start = got["opening_balance"] if got["opening_balance"] is not None else last_balance
         repaired_here = repair_balances(got["transactions"], start, owed)
         bad = broken_balances(got["transactions"], start, owed)
-        if bad:  # read this page once more, told which lines do not follow
-            again, again_dates = _ask(_STATEMENT, STATEMENT_SCHEMA, text[:limit],
-                                      f"- running_balances: the balance does not follow on transaction(s) {bad[:20]} "
-                                      "of this page. Check debit against credit, and missed or doubled lines.")
+        # read this page once more, told which lines do not follow
+        second = _ask_again(_STATEMENT, STATEMENT_SCHEMA, text[:limit],
+                            f"- running_balances: the balance does not follow on transaction(s) {bad[:20]} "
+                            "of this page. Check debit against credit, and missed or doubled lines.", took) if bad else None
+        if second:
+            again, again_dates = second
             attempts += 1
             again_start = again["opening_balance"] if again["opening_balance"] is not None else last_balance
             again_repaired = repair_balances(again["transactions"], again_start, owed)
@@ -839,8 +864,17 @@ NAMERS = (_is("vehicle_registration", vehicle.is_certificate), _is("road_tax", r
           _is("insurance_endorsement", insurance.is_endorsement), _is("motor_insurance", insurance.is_motor))
 
 
+MAX_LINE = 500  # characters. No form prints a line this long, and a PDF's stored text may hold one of any length
+
+
+def _of_a_form(lines: list) -> list:
+    """The lines a form could print: what a test or a reader of a form is given to look at. A
+    line of any length costs a pattern that looks along it that much more work."""
+    return [ln for ln in lines if len(ln.get("text") or "") <= MAX_LINE]
+
+
 def _form_of(lines: list) -> Optional[str]:
-    lines = headings.level(lines)  # the page's own print: not a stamp or a watermark laid across it
+    lines = headings.level(_of_a_form(lines))  # the page's own print: not a stamp or a watermark laid across it
     for which in NAMERS:
         try:
             kind = which(lines)
@@ -880,6 +914,119 @@ def identify(pages: list[dict], texts: list[str]) -> Optional[str]:
     return None
 
 
+# How a page can show what it is. The kinds a strict test of a page names ("form"), the kinds a heading names
+# ("heading": a sales paper, a payslip, an order list, a bank's statement), and every other kind that has
+# words of its own ("words"). The words of a page are the weakest of the three: they never name a kind that
+# has a test or a heading of its own, since that test looked at the page and did not find it.
+STRICT_KINDS = ("vehicle_registration", "road_tax", "driving_licence", "vocational_licence", "mykad", "driver_permit",
+                "vehicle_inspection", "insurance_endorsement", "motor_insurance")
+HEADED_KINDS = tuple(kind for kind, _ in _SALES) + ("bank_statement",)
+# the values of `type` that say how to read a file, not what a document is
+WAYS_OF_READING = ("auto", "custom", "table", "table_grid")
+MAX_EXPECTED = 10
+
+
+def identified_by(kind: str) -> list:
+    """How a page can show that it is this kind, as POST /v1/analyse says it under `named_by`.
+    Empty: nothing a page shows names this kind, and a document is never found to match it."""
+    if kind in STRICT_KINDS:
+        return ["form"]
+    if kind in HEADED_KINDS:
+        return ["heading"]
+    worded = kind == "utility_bill" or (kind in doctypes.DOCS and doctypes.DOCS[kind]["words"] is not None)
+    return ["words"] if worded else []
+
+
+def clean_expect(values: list) -> Optional[list]:
+    """The kinds a caller says a document should be, each once and in the order given; None for none.
+    A value that is no kind of document is refused: an expectation that could never be met would
+    answer "not what was expected" for every file."""
+    kinds = list(dict.fromkeys(values))
+    unknown = [k for k in kinds if k not in TYPES or k in WAYS_OF_READING]
+    if unknown:  # said back with nothing in it but what a kind's name can hold
+        raise ApiError(422, "bad_expect", "expect takes kinds of document as GET /v1/types lists them (not auto, custom, "
+                       "table or table_grid); not one of them: " + ", ".join(re.sub(r"[^a-z0-9_]", "?", k)[:40] for k in unknown[:5]))
+    if len(kinds) > MAX_EXPECTED:
+        raise ApiError(422, "bad_expect", f"expect takes at most {MAX_EXPECTED} kinds")
+    return kinds or None
+
+
+def by_words(pages: list[dict], texts: list[str]) -> Optional[str]:
+    """The kind the words of the pages point at, for a document none of whose pages says what it is.
+    Weaker than a name: nothing is checked but which kind's words the text uses most. None where the
+    words point at nothing, or at a kind that has a test or a heading of its own (that test looked
+    at the pages and did not find it; where no test could look, at text without places, the words
+    stand)."""
+    if not any(t.strip() for t in texts):
+        return None
+    kind = _guess_pack(texts)
+    if kind == "invoice" or kind in HEADED_KINDS:  # "invoice" is what the guess falls back on, not a finding
+        return None
+    if kind in STRICT_KINDS and any(p.get("lines") for p in pages):
+        return None
+    return kind
+
+
+def describe(pages: list[dict], texts: list[str], expected: Optional[list] = None) -> dict:
+    """What a document is, how that is known and, where the caller expects certain kinds, whether
+    it is one of them. It goes by the pages alone: never by the model, and never by what a reader
+    can make of a page it is told to read.
+
+    Each of the first three pages may say what it is: by the form it is (`named_by` "form"), else
+    by its heading ("heading"). The first page that says so names the document; with `expected`,
+    the first page that names an expected kind does (a file may hold the expected paper behind
+    another), and `matches_expected` is then true. A document named as another kind is not what
+    was expected: false. Where no page says what it is, the words of the text may point at a kind
+    ("words"): that can show the document to be an expected kind, and is never enough to say it
+    is not, so `matches_expected` is then true or None (cannot tell). `also` lists what else the
+    first pages are."""
+    named = []  # (position, kind, how) for each of the first pages that says what it is
+    for n, page in enumerate(pages[:3]):
+        kind, how = name_form([page])[0], "form"
+        if not kind:
+            kind, how = _heading_kind(texts[n] if n < len(texts) and texts[n] else page.get("text") or ""), "heading"
+        if kind:
+            named.append((n, kind, how))
+    chosen = next((found for found in named if expected and found[1] in expected), named[0] if named else None)
+    if chosen:
+        at, kind, how = chosen
+        number, matches = pages[at].get("page", at + 1), (kind in expected if expected else None)
+    else:
+        kind, number = by_words(pages[:3], texts), None
+        how, matches = "words" if kind else None, True if kind and expected and kind in expected else None
+    also = []
+    for at, other, _ in named:
+        entry = {"page": pages[at].get("page", at + 1), "type": other, "label": label(other)}
+        if other != kind and entry not in also:
+            also.append(entry)
+    has_text = any(t.strip() for t in texts) or any((p.get("text") or "").strip() for p in pages)
+    layout = layout_of(kind, pages)
+    return {"type": kind, "label": label(kind), "layout": layout, "layout_label": layout_label(kind, layout),
+            "named_by": how, "page": number,
+            # why there is no name: nothing could be read at all, or what was read is no paper this service can name
+            "reason": None if kind else "not_recognised" if has_text else "no_text",
+            "expected": list(expected) if expected else None, "matches_expected": matches, "also": also}
+
+
+def choose(expected: list, pages: list[dict], texts: list[str]) -> Optional[str]:
+    """Which of several expected kinds to read a document as, when its pages do not say which it
+    is: the first whose reader by position can read the pages, either way up; else the one whose
+    own words the text uses (at least three of them, and more than any other expected kind's);
+    else None. This only chooses how to read a paper on the caller's word; it says nothing about
+    what the paper is."""
+    for kind in expected:
+        try:
+            if kind in FORMS and (FORMS[kind](pages) or FORMS[kind](_upside_down(pages))):
+                return kind
+        except Exception:  # noqa: BLE001 - a reader that cannot follow a page has not read it
+            continue
+    text = "\n".join(texts)
+    hits = {kind: len({m.lower() for m in doctypes.DOCS[kind]["words"].findall(text)})
+            for kind in expected if kind in doctypes.DOCS and doctypes.DOCS[kind]["words"] is not None}
+    best = max(hits.values(), default=0)
+    return next(kind for kind in expected if hits.get(kind) == best) if best >= 3 else None
+
+
 def label(kind: Optional[str]) -> Optional[str]:
     """The name of a kind as people say it: "Driving licence" for driving_licence."""
     if kind is None:
@@ -893,7 +1040,7 @@ def _own_print(read):  # noqa: ANN001, ANN202
     The stamp's own lines are passed beside them (`across`: the ones the reader of the picture marked; `laid`:
     every line left out of the page's own print), for a reader that says where a stamp lay or what it says."""
     def own(page: dict) -> dict:
-        lines = page.get("lines") or []
+        lines = _of_a_form(page.get("lines") or [])
         level = headings.level(lines)
         kept = {id(ln) for ln in level}
         return {**page, "lines": level, "across": [ln for ln in lines if ln.get("across")],
@@ -934,7 +1081,7 @@ def layout_of(kind: Optional[str], pages: list[dict]) -> Optional[str]:
             if _form_of(lines) != kind:
                 continue
             try:
-                found = LAYOUTS[kind][1](headings.level(lines))  # the page's own print, as its reader is given it
+                found = LAYOUTS[kind][1](headings.level(_of_a_form(lines)))  # the page's own print, as its reader is given it
             except Exception:  # noqa: BLE001 - saying which layout a document is never fails a reading
                 found = None
             return found if found in LAYOUTS[kind][0] else None

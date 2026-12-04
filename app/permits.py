@@ -106,8 +106,11 @@ def is_permit(lines: list[dict]) -> bool:
 
 
 _CHASSIS = re.compile(r"[A-Z0-9]{17}")
-_SLIP_MARKS = (r"PUSPA", r"\bPERAKUAN\b[\s\S]*\bPEMERIKSAAN\b|\bPEMERIKSAAN\b[\s\S]*\bPERAKUAN\b", r"KOD\s*PUSAT",
-               r"SAH\s*SEHINGGA|VALID\s*UNTIL", r"(?:BERKALA|METER\s*TEKSI)\W*\d", r"(?:^|\n)[A-Z]\s?\d{9}(?:\n|$)")
+_SLIP_MARKS = (r"PUSPA", r"KOD\s*PUSAT", r"SAH\s*SEHINGGA|VALID\s*UNTIL", r"(?:BERKALA|METER\s*TEKSI)\W*\d",
+               r"(?:^|\n)[A-Z]\s?\d{9}(?:\n|$)")
+# the slip's name is one more mark: its two words, wherever on the page each stands. They are looked for one by
+# one: a single pattern for both takes the square of the length of a page that prints the first word many times
+_SLIP_NAME = (re.compile(r"\bPERAKUAN\b"), re.compile(r"\bPEMERIKSAAN\b"))
 
 
 def is_inspection(lines: list[dict]) -> bool:
@@ -127,7 +130,8 @@ def is_inspection(lines: list[dict]) -> bool:
     if _OTHER.search(whole):
         return False
     chassis = any(_CHASSIS.fullmatch(t) and any(ch.isalpha() for ch in t) and any(ch.isdigit() for ch in t) for t in texts)
-    return chassis and sum(1 for mark in _SLIP_MARKS if re.search(mark, whole)) >= 2
+    marks = sum(1 for mark in _SLIP_MARKS if re.search(mark, whole)) + all(word.search(whole) for word in _SLIP_NAME)
+    return chassis and marks >= 2
 
 
 def evp(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
