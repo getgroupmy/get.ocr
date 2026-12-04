@@ -117,7 +117,7 @@ LABELS: list[tuple[str, str, Callable]] = [
                       r"rujukan\s*sijil|certificate\s*ref\.?\s*no\.?", _number),
     ("cover_note_number", r"(?:e-?)?cover\s*note\s*no\.?|no\.?\s*nota(?:\s*perlindungan)?|e-?c/?note\s*no\.?", _number),
     ("insured_name", r"the\s*insured|pemegang\s*polisi|policy\s*holder|insured\s*name|name\s*of\s*insured|participant(?:\s*name)?"
-                     r"|\binsured\b|\bpemunya\b|yang\s*diinsuranskan", _name),
+                     r"|\binsured\b|\bpemunya\b|nama\s*(?:yang\s*)?diinsuranskan|yang\s*diinsuranskan", _name),
     ("id_number", r"i\.?\s?c\.?\s*no\.?|nric(?:\s*no\.?)?|no\.?\s*kad\s*pengenalan|new\s*i/?c\s*no\.?|no\.?\s*k/?p(?:\s*baru)?", _identity),
     ("plate_number", r"veh\w{3,5}(?:/trailer)?\s*reg\w*\.?(?:/trailer)?(?:\s*no\.?)?|reg(?:istration|n)\.?\s*no\.?|"
                      r"no\.?\s*pendaftaran(?:\s*kend\w*)?|vehicle\s*no\.?|index\s*mark|\breg\.?\s*no\b\.?", _plate),
@@ -173,7 +173,12 @@ def _financier(text: str) -> Optional[str]:
     A heading in capitals that happens to stand under the label ("DESCRIPTION OF VEHICLE") is none."""
     if not re.fullmatch(r"[A-Z0-9][A-Z0-9 .,'&()/\-]{3,70}", text) or not _LENDER.search(text):
         return None
-    return text if not re.search(r"\bRM\b|\d{4}|SEWA\s*BELI|HIRE\s*PURCHASE|PINJAMAN|\bLOAN\b", text) and not _SAID.search(text) else None
+    return text if not re.search(r"\bRM\b|\d{4}|SEWA\s*BELI|HIRE\s*PURCHASE|PINJAMAN|\bLOAN\b", text) and not _SAID.search(text) \
+        and not _ADDRESS.search(text) else None
+
+
+# a line of an address, under a label left empty: a bank's tower or a street ("MENARA NORTHWIND BANK") is no lender
+_ADDRESS = re.compile(r"\b(?:MENARA|WISMA|JALAN|JLN|TINGKAT|ARAS|LEVEL|FLOOR|LOT|BANGUNAN|LORONG|PERSIARAN)\b")
 
 
 # a line that holds a lender's word and says something ("PAYMENT BY CREDIT CARD", "REGULATED BY BANK NEGARA
@@ -188,10 +193,11 @@ _NOT_A_LENDER = re.compile(r"INSUR|TAKAFUL|ASSURANCE|AGENCY|AGENSI", re.I)
 # in Malay, in English or in both ("Tahun Dibuat / Year of Manufacture").
 VEHICLE: list[tuple[str, str, Callable]] = [
     ("year_made", r"year\s*of\s*(?:manufacture|make|mfg)\.?|make\s*year|tahun\s*di(?:per)?buat\w*|tahun\s*(?:buatan|pembuatan)", _year),
-    ("engine_capacity_cc", r"cubic\s*capacity|keupayaan\s*(?:enjin|padu)|isi\s*padu(?:\s*enjin)?|engine\s*capacity|engine\s*c\.?\s?c\b\.?",
-     _cc),
+    ("engine_capacity_cc", r"cubic\s*capacity|keupayaan\s*(?:enjin|padu)|isi\s*padu(?:\s*enjin)?|engine\s*capacity|engine\s*c\.?\s?c\b\.?|"
+                           # "C.C. : 1496" at a line's head: a colon has to follow it there
+                           r"^c\.?\s?c\b\.?(?=\s*:)", _cc),
     ("seating_capacity", r"seating\s*capacity|muatan\s*tempat\s*duduk|ruang\s*duduk|bil(?:angan|\.)?\s*tempat\s*duduk|"
-                         r"n(?:o|umber)\.?\s*of\s*seats?", _seats),
+                         r"n(?:o|umber)\.?\s*of\s*seats?|^seats?\b(?=\s*:)", _seats),
     ("financier_name", r"hire\s*purchase|sewa\s*beli|hak\s*milik\s*dituntut", _financier),
 ]
 # what a label goes on with, in its own or the other language, before its value: "(CC)", "including driver",
@@ -200,7 +206,12 @@ _LABEL_TAIL = {
     "year_made": r"manufacture|make\s*year|make|year",
     "engine_capacity_cc": r"\(?\s*c\.?\s?c\.?\s*\)?",
     "seating_capacity": _WITH_DRIVER,
-    "financier_name": r"\(?\s*(?:financiers?|bank\s*/\s*finance\s*company|syarikat\s*kewangan|owners?|company|co\b\.?|leasing|"
+    # the label's other language in brackets, whatever its words ("(Pemilik Sewa Beli)"), as long as no lender's
+    # word stands in them; a bracket left over from a piece already passed
+    "financier_name": r"\((?![^)]*(?:bank|berhad|\bbhd\b|finance|credit|kredit|capital|islamic|koperasi|amanah|kewangan))"
+                      r"\s*[a-z][a-z .'/&-]{0,40}\)|\)|"
+                      r"\(?\s*(?:if\s*any|jika\s*ada|name\s*of\s*(?:the\s*)?financiers?|nama(?:\s*syarikat)?|financiers?|"
+                      r"bank\s*/\s*finance\s*company|syarikat\s*kewangan|owners?|company|co\b\.?(?![-\w])|leasing|"
                       r"pem\w{3,6}|syarikat|employer'?s?|loan|pinjaman|majikan|oleh)\s*\)?",
 }
 # what else a schedule prints as a label: a value is never looked for past the next label on its row
@@ -333,8 +344,10 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
 
 # what says the cover does not extend to a use: "E-Hailing : NO", "Not covered", "Excluding e-hailing use". The
 # no-claim discount ("No Claim Discount", "Diskaun Tanpa Tuntutan") says nothing of it, nor "No." or "No 112" of a number.
-_NEGATED = re.compile(r"\bno\b(?!\.|\s*claim|\s*\d)|\bnot\b|\bnil\b|\bn/a\b|\btidak\b|\btiada\b|\btanpa\b(?!\s*tuntutan)|\bkecuali|"
-                      r"\bexclu|\bwithout\b", re.I)
+# Nor "no excess", "without excess" or "not exceeding": they say what the cover gives.
+_NEGATED = re.compile(r"\bno\b(?!\.|\s*claim|\s*\d|\s*excess)|\bnot\b(?!\s*exceed)|\bnil\b|\bn/a\b|\btidak\b|\btiada\b|"
+                      r"\btanpa\b(?!\s*tuntutan)|\bkecuali|"
+                      r"\bexclu|\bwithout\b(?!\s*(?:any\s*)?excess)", re.I)
 
 
 # a cell beside a cover that says, whole, that it is not given: "NO", "Not Covered", "NIL", "N/A", a dash
@@ -348,15 +361,25 @@ def _e_hailing(rows: list) -> Optional[bool]:
     on its own line or by the whole of the cell beside it; None (cannot tell) where every mention is
     denied; False where the page never names it. A cell beside that only holds a denial among other words
     ("No excess") denies nothing of the cover, and "N/A" or a dash in the sum's column is no denial where a
-    premium follows on the row."""
+    premium follows it on the row with no other label or word between."""
     said = []
     for row in rows:
         for n, ln in enumerate(row):
             if E_HAILING.search(ln["text"]):
                 beside = row[n + 1]["text"] if n + 1 < len(row) else ""
                 denied = bool(_DENIED.fullmatch(beside))
-                if denied and not re.fullmatch(r"[\s:(]*(?:no|not\s*\w+|nil|tiada|tidak\w*|excluded)[\s.)]*", beside, re.I):
-                    denied = not any(_money(other["text"]) for other in row[n + 2:])  # "N/A" or a dash, with no premium after it
+                if denied and not re.fullmatch(r"[\s:(]*(?:not\s*\w+|tidak\w*|excluded)[\s.)]*", beside, re.I):
+                    # "NIL", "N/A" or a dash in the excess or sum's column, with no premium above nought after it
+                    # only an amount that follows straight on, with no label or word between, is the cover's: one
+                    # after another label ("Gross Premium  589.49" in the next column) is that label's
+                    paid = False
+                    for other in row[n + 2:]:
+                        if re.search(r"[A-Za-z]{2}", other["text"]) and not re.fullmatch(r"\s*RM\s*[\d,.]+\s*", other["text"], re.I):
+                            break
+                        if float(_money(other["text"]) or 0) > 0:
+                            paid = True
+                            break
+                    denied = not paid
                 said.append(not (_NEGATED.search(ln["text"]) or denied))
     return True if any(said) else None if said else False
 
@@ -399,7 +422,7 @@ def _settle(f: dict, amounts: list[float]) -> None:
 _LEAD = " \t:;./-\uff1a"  # what stands between a label and its value; a scanned colon is often read as the wide one
 
 
-def _own_value(text: str, own, numbered: bool = False) -> tuple:  # noqa: ANN001
+def _own_value(text: str, own, numbered: int = 0) -> tuple:  # noqa: ANN001
     """What follows a label, as far as the next label: (the value, whether another label starts it).
     What the label itself goes on with is passed over first: the same label in the other language
     and its tail ("Tahun Dibuat / Year of Manufacture : 2019", "Seating Capacity (including driver) 5").
@@ -418,7 +441,8 @@ def _own_value(text: str, own, numbered: bool = False) -> tuple:  # noqa: ANN001
     m = _A_LABEL.search(text)
     before = (text[:m.start()] if m else text).strip(_LEAD)
     if m and numbered:
-        if re.fullmatch(_ITEM, before, re.I):
+        raw = text[:m.start()].strip(" \t:;\uff1a")
+        if re.fullmatch(_ITEM, raw, re.I) and (raw[-1:] in ".)") + 1 == numbered:  # the same form as the label's own
             return "", True
         before = re.sub(r"(?<=\S)\s+%s$" % _ITEM, "", before, flags=re.I)
     return before, bool(m and not before)
@@ -427,6 +451,40 @@ def _own_value(text: str, own, numbered: bool = False) -> tuple:  # noqa: ANN001
 def _cc_said(text: str) -> Optional[str]:
     """An engine's size under a label of several units: only a value that says it is in cubic centimetres."""
     return _cc(text) if re.search(r"\d\s*c\.?\s?c\b\.?$", text, re.I) else None
+
+
+def _the_one_above_s(value: str, ln: dict, box: tuple, placed: list, row_of: dict, width: float) -> bool:
+    """Whether a value belongs to the label of `VEHICLE` on the row above `ln`, in its column: that label carries
+    nothing on its own line or to its right, and the value has the shape its value must have."""
+    for up, b, t in placed:
+        if row_of[id(up)] != row_of[id(ln)] - 1 or abs(b[0] - box[0]) >= 0.06 * width:
+            continue
+        if any(row_of[id(other)] == row_of[id(up)] and o[0] > b[0] and other is not up for other, o, _ in placed):
+            return False
+        for name, label, shape in VEHICLE:
+            m = re.search(label, t, re.I)
+            if m and _own_value(t[m.end():], re.compile("(?:%s|%s)" % (label, _LABEL_TAIL[name]), re.I)) == ("", False):
+                return shape(value) is not None
+    return False
+
+
+def _lender_on_the_row(beside: list, own, numbered: int) -> Optional[str]:  # noqa: ANN001
+    """The lender on the financier label's row, where the first piece beside the label is not it: a schedule that
+    prints the label with no colon has the lender far to its right, with the cells of a premium column between
+    ("Hire Purchase Owner (Pemilik Sewa Beli)  Basic Premium  1,234.00  NORTHWIND BANK BERHAD"). The nearest piece
+    that is a lender's name; only an amount or a short cell of one or two words with no colon is passed over, so a
+    lender is never taken past another label and its value."""
+    for piece, _ in beside:
+        value, ends = _own_value(piece, own, numbered)
+        if not value and not ends:
+            continue
+        got = _financier(value) if value else None
+        if got:
+            return got
+        if not (re.fullmatch(r"[\s(]*(?:RM\s*)?[\d,.]+[\s)]*%?", piece, re.I)
+                or (len(piece.split()) <= 2 and not re.search("[:：]", piece))):
+            return None
+    return None
 
 
 def _vehicle(placed: list, row_of: dict, width: float) -> dict:
@@ -452,16 +510,27 @@ def _vehicle(placed: list, row_of: dict, width: float) -> dict:
             if name == "engine_capacity_cc" and (_SEVERAL.match(rest) or (several and re.fullmatch(r"\s*/\s*", rest))):
                 many = _SEVERAL.match(rest)
                 rest, check = rest[many.end():] if many else "", _cc_said
-            numbered = bool(re.search(r"(?:^|\s)%s\s*$" % _ITEM, text[:m.start()], re.I))
+            item = re.search(r"(?:^|\s)(%s)\s*$" % _ITEM, text[:m.start()], re.I)
+            numbered = (item.group(1).rstrip()[-1:] in ".)") + 1 if item else 0  # 1: bare numbers, 2: "4." or "b)"
+            height = max(box[3] - box[1], 1)
             value, ends = _own_value(rest, own, numbered)
             if value or ends:  # the label's own line carries its value, or goes on with another label
                 found = check(value) if value else None
                 if found is not None:
                     f[name] = found
                 continue
-            height = max(box[3] - box[1], 1)
-            beside = [(t, None) for _, t in sorted((b[0], t) for other, b, t in placed
-                                                   if row_of[id(other)] == row_of[id(ln)] and b[0] > box[0] and other is not ln)]
+            right = sorted(((b[0], b[1]), t) for other, b, t in placed
+                           if row_of[id(other)] == row_of[id(ln)] and b[0] > box[0] and other is not ln)
+            beside = [(t, None) for _, t in right]
+            # a photo that has moved every value a line lower: a value to the right that stands higher than its label
+            # and that the label one row above, with nothing beside it, would take is the one above's ("Year of
+            # Manufacture" over "Cubic Capacity  2021"). The label then has nothing beside it.
+            for n, ((_, top), t) in enumerate(right):
+                value, ends = _own_value(t, own, numbered)
+                if value or ends:  # the first piece that carries anything
+                    if value and top < box[1] - 0.2 * height and _the_one_above_s(value, ln, box, placed, row_of, width):
+                        beside = beside[:n]
+                    break
             # under the label, row by row; on a row, the piece nearest the label's left edge (not the first by its text)
             under = [(t, r) for r, _, t in sorted((row_of[id(other)], abs(b[0] - box[0]), t) for other, b, t in placed
                                                   if box[3] - 0.3 * height < b[1] < box[3] + 4.6 * height and other is not ln
@@ -485,6 +554,8 @@ def _vehicle(placed: list, row_of: dict, width: float) -> dict:
                     level = level or bool(value)
                     break  # the first piece that carries anything decides
                 found.append(got)
+            if name == "financier_name" and found[0] is None and not none:
+                found[0] = _lender_on_the_row(beside, own, numbered)
             values = {v for v in found if v is not None}
             if len(values) == 1 and not none:
                 f[name] = values.pop()
