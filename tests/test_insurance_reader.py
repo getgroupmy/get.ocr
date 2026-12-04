@@ -376,3 +376,20 @@ def test_a_denied_e_hailing_cell_stays_denied_by_an_amount_of_another_label_on_i
     # an amount straight after the cell is the cover's premium, also with RM before it
     for premium in ("150.00", "RM 150.00"):
         assert read(("E-Hailing", 60, 620), ("NIL", 400, 620), (premium, 900, 620))["extra"]["e_hailing"] is True, premium
+
+
+def test_a_dash_on_the_next_label_s_row_under_a_long_label_does_not_cancel_its_value():
+    # the shape of real schedules: a label in two languages long enough to reach over the value column, its value to its
+    # right, and on the next row another label whose value is a dash or "NIL" standing under the long label. That dash
+    # is the next label's: the lender and the engine's size beside their own labels are still read
+    for bank in ("NORTHWIND BANK BHD", "NORTHWIND ISLAMIC BERHAD"):
+        for nxt in ([("Excess / (Ekses)", 94, 640), ("-", 400, 640)], [("Named Driver", 94, 640), ("NIL", 300, 640)]):
+            for between in ([], [("1,234.00", 700, 600)]):
+                body = [("Hire Purchase Owner / (Pemilik Sewa Beli)", 94, 600)] + between + [(bank, 1240, 600)] + nxt
+                assert vehicle(*body) == {"financier_name": bank}, body
+    for nxt in ([("Tonnage :", 60, 240), ("-", 450, 237)], [("Hire Purchase Owner :", 60, 240), ("-", 450, 240)],
+                [("Kuasa Kuda :", 60, 240), ("N/A", 400, 242)]):
+        body = [("Cubic Capacity / Keupayaan Enjin :", 60, 200), ("1998", 450, 196)] + nxt
+        assert vehicle(*body) == {"engine_capacity_cc": "1998"}, body
+    # a dash beside the label itself still says there is none
+    assert vehicle(("Hire Purchase Owner / (Pemilik Sewa Beli)", 94, 600), ("-", 700, 600), ("NORTHWIND BANK BHD", 94, 640)) == {}

@@ -542,7 +542,8 @@ def _vehicle(placed: list, row_of: dict, width: float) -> dict:
                     value, ends = _own_value(piece, own, numbered)
                     if not value and not ends:
                         continue  # the label going on, or a colon of its own
-                    if ends and level:
+                    shifted = bool(ends and level)
+                    if shifted:
                         # a value stands level with the label and the next label stands under it: a photo that has
                         # moved every value a line lower ("Cubic Capacity  2021" over "Seating Capacity  1496"). The
                         # value level with the label is then the one above's, so the first piece on the next label's
@@ -550,7 +551,10 @@ def _vehicle(placed: list, row_of: dict, width: float) -> dict:
                         value = next((v for v, e in (_own_value(p, own, numbered) for p, r in every[n + 1:] if r == row)
                                       if v and not e), "")
                     got = check(value) if value else None
-                    none = none or bool(value and re.fullmatch(r"(?:%s)(?:\s*/\s*(?:%s))*" % (_NONE.pattern, _NONE.pattern), value, re.I))
+                    # a dash or "NIL" on the next label's row is that label's own ("Excess : -" under a long label
+                    # in two languages whose value stands to its right): it says nothing of this one
+                    none = none or bool(value and not shifted and re.fullmatch(r"(?:%s)(?:\s*/\s*(?:%s))*" % (_NONE.pattern, _NONE.pattern),
+                                                                                value, re.I))
                     level = level or bool(value)
                     break  # the first piece that carries anything decides
                 found.append(got)
