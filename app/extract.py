@@ -154,7 +154,9 @@ _BALANCE_KINDS = ("supplier_statement", "ledger", "loan_statement", "trial_balan
                   "fleet_card_statement", "settlement_report", "instalment_schedule")
 _BANK_STRONG = re.compile(r"\bbank statement\b|penyata bank|penyata akaun", re.I)
 # the words only a utility's bill prints: an account number, a due date and an amount due stand on any paper that asks for money
-_UTILITY = re.compile(r"\bkwh\b|\bbil\b|tunggakan|caj semasa|current charges|meter", re.I)
+# (a meter as a bill names it, by its number or its reading: "meter" alone is a length on any hardware invoice, and in "odometer")
+_UTILITY = re.compile(r"\bkwh\b|\bbil\b|tunggakan|caj semasa|current charges|"
+                      r"\bmeter\s*(?:no\b|no\.|number|reading|read\b)|\b(?:no\.?|nombor|bacaan)\s*meter\b", re.I)
 
 
 def _statement_marks(text: str) -> int:
@@ -1020,22 +1022,36 @@ def _form_of(lines: list) -> Optional[str]:
     return None
 
 
-def name_form(pages: list[dict]) -> tuple:
+def name_form(pages: list[dict], texts: Optional[list] = None) -> tuple:
     """(kind, turned): the form the document is, by its first pages in their order, and whether
     the page that showed it had to be turned half a circle (a page photographed upside down is
-    read line by line all the same; only the places are turned). (None, False) when it is none."""
+    read line by line all the same; only the places are turned). (None, False) when it is none.
+    With `texts` (the text of each page), a page in front that names itself by its heading names
+    the document (as `identify` has it): a form behind it does not, unless that heading may stand
+    over the form too (the receipt for a vehicle's licence in front of the disc, see `_may_be`)."""
     # an order slip among other pages (its bill, the rest of a long slip) does not name the file: its reader by
     # position takes one page, and the pages together are read as what their words say
     several = sum(1 for p in pages if p.get("lines")) > 1
-    for page in pages[:3]:  # a document says what it is on its first pages; the first page that does names it
-        if not page.get("lines"):
-            continue
-        kind = _form_of(page["lines"])
-        if kind and not (several and kind in MODEL_TOO):
-            return kind, False
-        kind = _form_of(_upside_down([page])[0]["lines"])
-        if kind and not (several and kind in MODEL_TOO):
-            return kind, True
+    front = []  # (kind, text) of each page in front that names itself by its heading
+
+    def ahead(kind: str) -> bool:
+        # the receipt the department gives for a vehicle's licence, in front of the disc, says so in any wording
+        return all((named == "receipt" and kind == "road_tax" and bool(_LICENCE_PAID.search(text)))
+                   or _may_be(kind, named, "heading", text) for named, text in front)
+
+    for n, page in enumerate(pages[:3]):  # a document says what it is on its first pages; the first page that does names it
+        if page.get("lines"):
+            kind = _form_of(page["lines"])
+            if kind and not (several and kind in MODEL_TOO):
+                return (kind, False) if ahead(kind) else (None, False)
+            kind = _form_of(_upside_down([page])[0]["lines"])
+            if kind and not (several and kind in MODEL_TOO):
+                return (kind, True) if ahead(kind) else (None, False)
+        if texts is not None:
+            text = texts[n] if n < len(texts) and texts[n] else page.get("text") or ""
+            named = _heading_kind(text)
+            if named:
+                front.append((named, text))
     return None, False
 
 
@@ -1110,6 +1126,8 @@ def by_words(texts: list[str]) -> Optional[str]:
     return None if kind == "invoice" or kind in HEADED_KINDS or kind in STRICT_KINDS else kind
 
 
+# a receipt that names the vehicle's licence or the department that issues it, anywhere on it
+_LICENCE_PAID = re.compile(r"lesen\s*kenderaan\s*motor|\blkm\b|cukai\s*jalan|road\s*tax|jabatan\s*pengangkutan\s*jalan|\bjpj\b", re.I)
 _LICENCE_RECEIPT = re.compile(r"\W*lesen\s*kenderaan\s*motor(?:\s*\(?\s*lkm\s*\)?)?\W*", re.I)
 
 
@@ -1196,6 +1214,33 @@ def describe(pages: list[dict], texts: list[str], expected: Optional[list] = Non
             "expected": list(expected) if expected else None, "matches_expected": matches, "also": also}
 
 
+# a payslip's words for the pay itself: EPF, SOCSO and PCB are paid and taken on a bank's lines and a tax form too
+_PAY_WORDS = re.compile(r"pay ?slip|slip gaji|penyata gaji|salary slip|net pay|gaji bersih|basic (?:salary|pay)|gaji pokok", re.I)
+
+
+def _sentence(piece: str) -> bool:
+    """Whether a piece of a line reads as a sentence (a letter's, a notice's) rather than a label or a title."""
+    words = re.findall(r"[A-Za-z]+", piece)
+    return len(words) >= 6 and (piece.rstrip().endswith((".", "!", "?")) or sum(w.islower() for w in words) >= 4)
+
+
+def _choice_hits(kind: str, text: str) -> int:
+    """How many different words of a kind a text uses, for choosing between expected kinds. A catalogue
+    kind counts as doctypes counts it (its name on a line of its own where it has one); a payslip by a
+    payslip's words, where one says pay (deductions alone stand on a bank's lines too); a utility's bill by
+    a bill's words, and only where it prints a word no other paper that asks for money prints (an invoice
+    has an amount due and a due date too). A word inside a sentence is a letter's, not a label: not counted."""
+    if kind in doctypes.DOCS:
+        return doctypes.hits(kind, text)
+    words = _PAYSLIP_WORDS if kind == "payslip" else _words_of(kind)
+    if words is None:
+        return 0
+    text = "\n".join(p for p in re.split(r"\n|\s{2,}", text) if not _sentence(p))
+    if (kind == "utility_bill" and not _UTILITY.search(text)) or (kind == "payslip" and not _PAY_WORDS.search(text)):
+        return 0
+    return len({m.lower() for m in words.findall(text)})
+
+
 def choose(expected: list, pages: list[dict], texts: list[str]) -> Optional[str]:
     """Which of several expected kinds to read a document as, when its pages do not say which it
     is: the one whose reader by position can read the pages, either way up; else the one whose
@@ -1213,7 +1258,7 @@ def choose(expected: list, pages: list[dict], texts: list[str]) -> Optional[str]
     if read:
         return read[0] if len(read) == 1 else None
     text = "\n".join(texts)
-    hits = {kind: doctypes.hits(kind, text) for kind in expected if kind in doctypes.DOCS}
+    hits = {kind: _choice_hits(kind, text) for kind in expected}
     best = max(hits.values(), default=0)
     most = [kind for kind in expected if hits.get(kind) == best]
     return most[0] if best >= 3 and len(most) == 1 else None
@@ -1315,7 +1360,7 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         # and where the reader cannot follow the labels (glare, a shifted column, text without places)
         # the model does
         looked = look or pages
-        kind, turned = name_form(looked)
+        kind, turned = name_form(looked, texts)  # a heading on a page in front names it before a form behind
         if kind in FORMS:
             form, read_from = _by_form(kind, pages, looked, turned)
         elif kind is None:

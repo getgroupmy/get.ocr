@@ -377,7 +377,8 @@ def name_document(doc: dict, pages: list, texts: list, identified=_UNSET) -> dic
     pages themselves show it (extract.layout_of); `document_layout_label` says it as people do."""
     read_as = doc.get("document_type")
     read_as = None if read_as in NOT_A_KIND else read_as
-    form, _ = extract.name_form(pages)  # a form is what it is, whatever it was read as
+    # a form is what it is, whatever it was read as, unless a page in front of it names itself by its heading
+    form, _ = extract.name_form(pages, texts)
     kind = form or read_as or (extract.identify(pages, texts) if identified is _UNSET else identified)
     if kind != doc.get("document_type"):
         doc["identified_type"] = kind
