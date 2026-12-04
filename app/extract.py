@@ -412,25 +412,72 @@ def _alone(v: float, text: str) -> bool:
     return bool(re.search(rf"(?<![0-9A-Za-z])(?<![0-9][/.,:\-]){int(abs(v))}(?![0-9A-Za-z])(?![/.,:\-][0-9])", text))
 
 
+# a month by its name, in English or Malay: a year after one is the year of a date ("12 MAR 2019")
+_MONTH = (r"\b(?:jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch)?|mac|apr(?:il)?|may|mei|june?|jul(?:y|ai)?|"
+          r"aug(?:ust)?|ogos|sept?(?:ember)?|oct(?:ober)?|okt(?:ober)?|nov(?:ember)?|dec(?:ember)?|dis(?:ember)?)")
+
+# a field whose name says it holds a count: never printed as an amount, so "Stamp Duty 5.00" shows no seats
+_COUNT = r"(?:^|_)(?:count|seats?|pax|passengers?|qty|quantity|(?:num|number|no)_of)(?:_|$)"
+
+
+def _in_dated(year: int, text: str) -> bool:
+    """Whether a year stands in a date that names its month: "12 MAR 2019", "12-MAR-2019", "2019-MAR-12",
+    "March 12, 2019"."""
+    month = rf"{_MONTH}(?![a-z])"
+    return bool(re.search(rf"{month}\.?[\s.,/\-]*{year}(?!\d)", text, re.I)
+                or re.search(rf"(?<!\d){year}[\s.,/\-]*{month}", text, re.I)
+                or re.search(rf"{month}\.?\s*\d{{1,2}}(?:st|nd|rd|th)?\s*,?\s*{year}(?!\d)", text, re.I))
+
+
+def _named(key: str, text: str) -> bool:
+    """Whether a line names a field. A field with words of its own on paper (`_SAID_AS`) is named only by
+    them: "Engine Capacity" does not name the seats, nor "Made in" the year."""
+    if key in _SAID_AS:
+        return bool(re.search(_SAID_AS[key], text, re.I))
+    names = [rf"\b{re.escape(word[:4])}" for word in key.split("_") if len(word) >= 3]
+    return bool(names) and bool(re.search("|".join(names), text, re.I))
+
+
 def _shown(key: str, value, text: str) -> bool:  # noqa: ANN001
     """Whether a line shows a value the model gave to be the one its field means. Text and a number of some
     length are their own proof: the same letters or the same amount do not stand twice on a page by chance. A
     whole number under a hundred does (in an address, a date, a chassis number), and so does a year (in every
     date of that year). So a small number counts where it is printed as an amount ("90.00"), or stands alone on
-    a line that names its field ("Seating Capacity : 5"); a year counts where it stands alone."""
+    a line that names its field ("Seating Capacity : 5"); a year counts where it stands alone, and not in a
+    date that names its month unless the line names its field. A count, a year or a percent (`_SAID_AS`, or a
+    field whose name says it is a count, `_COUNT`) printed as an amount counts only where the line names it:
+    "Stamp Duty 5.00" is no seat count. Text of no letters or digits shows nothing, and text of a few characters
+    or a small number in words is held to the rules of a number; a figure with a leading zero (an IC number, a
+    postcode, a phone number) is text of its own."""
+    if isinstance(value, str):
+        squashed = _squash(value)
+        if not squashed:
+            return False
+        digits = value.strip()
+        if squashed.isdigit() and digits.isdigit():
+            if not digits.startswith("0"):
+                return _shown(key, int(digits), text)
+            # a figure with a leading zero ("050505015432", "01000") is text of its own; a short one ("05") is
+            # a small number, which counts where it stands alone on a line that names its field
+            if len(digits) <= 3:
+                return bool(re.search(rf"(?<![0-9A-Za-z])(?<![0-9][/.,:\-]){digits}(?![0-9A-Za-z])(?![/.,:\-][0-9])",
+                                      text)) and _named(key, text)
+            return _found(value, text)
+        if len(squashed) <= 3:
+            return bool(re.search(rf"(?<![0-9a-z]){re.escape(value.strip())}(?![0-9a-z])", text, re.I))
     if not _found(value, text):
         return False
     if isinstance(value, str) or isinstance(value, bool) or not float(value).is_integer():
         return True
     flat = _flat(text)
-    if re.search(rf"(?<![\d.]){abs(value):.2f}(?!\d)", flat):  # printed as an amount: 2,000.00 is no year
-        return True
+    if re.search(rf"(?<![\d.]){re.escape(f'{abs(value):.2f}')}(?!\d)", flat):  # printed as an amount: 2,000.00 is no year
+        if key not in _SAID_AS and not re.search(_COUNT, key, re.I) or _named(key, text):
+            return True
     if 1900 <= abs(value) <= 2100:
-        return _alone(value, flat)
+        return _alone(value, flat) and (not _in_dated(int(abs(value)), flat) or _named(key, text))
     if abs(value) >= 100:
         return True
-    names = [rf"\b{re.escape(word[:4])}" for word in key.split("_") if len(word) >= 3] + [_SAID_AS.get(key, r"(?!)")]
-    return _alone(value, flat) and bool(re.search("|".join(names), text, re.I))
+    return _alone(value, flat) and _named(key, text)
 
 
 def ground(fields: dict, list_key: Optional[str], pages: list[dict], check_rows: bool = True,
@@ -447,16 +494,20 @@ def ground(fields: dict, list_key: Optional[str], pages: list[dict], check_rows:
     missing, sources = [], {}
 
     def locate(value, key: Optional[str] = None) -> Optional[dict]:  # noqa: ANN001
-        def holds(text: str) -> bool:
-            return _found(value, text) if key is None or placed else _shown(key, value, text)
+        # a value a reader of the form took is first looked for on a line that shows it as the field's own, and
+        # only then where the page first holds it: a seat count read beside its label is not put in a chassis number
+        checks = [_found] if key is None else [lambda t: _shown(key, value, t)] + ([_found] if placed else [])
+        for check in checks:
+            def holds(text: str) -> bool:
+                return check(value, text) if check is _found else check(text)
 
-        for p in pages:
-            for ln in p.get("lines") or []:
-                if holds(ln["text"]):
-                    # confidence: how sure the reader was of that line; None for a PDF's own text, which is exact
-                    return {"page": p["page"], "box": ln["box"], "confidence": ln.get("confidence")}
-            if not p.get("lines") and any(holds(line) for line in p["text"].split("\n")):
-                return {"page": p["page"], "box": None, "confidence": None}
+            for p in pages:
+                for ln in p.get("lines") or []:
+                    if holds(ln["text"]):
+                        # confidence: how sure the reader was of that line; None for a PDF's own text, which is exact
+                        return {"page": p["page"], "box": ln["box"], "confidence": ln.get("confidence")}
+                if not p.get("lines") and any(holds(line) for line in p["text"].split("\n")):
+                    return {"page": p["page"], "box": None, "confidence": None}
         return None
 
     for key, value in fields.items():
