@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     # POST /v1/analyse answers within this many seconds, model included: the Cloudflare tunnel ends a request
     # at 100 seconds, and what the model was asked for is then given up and said, with the rest of the answer
     analyse_seconds: float = 80.0
+    # A sync POST /v1/extract or /v1/analyse that takes longer than this leaves one warning line in the log with
+    # its step timings (never any text, value, file name or external_ref). 0 turns it off.
+    slow_read_seconds: float = 8.0
     max_pages: int = 100  # per job
     # Webhooks to this machine or the local network are refused unless this is on: whoever can set a
     # webhook could otherwise make the server call internal services. Turn it on only when the apps

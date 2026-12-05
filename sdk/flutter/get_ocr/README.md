@@ -82,6 +82,7 @@ Deno.serve(async (req) => {
       filename: file.name,
       expect: list(form!.get("expect")),
       want: list(form!.get("want")) as ("identify" | "read" | "extract")[] | undefined,
+      model: form!.get("model") === "never" ? "never" : undefined,
     });
     return reply(answer); // unchanged
   } catch (e) {
@@ -109,6 +110,13 @@ part:
 | `notConfirmed` | `matches_expected` null: the paper does not say what it is, or not enough to settle it | Not the same as wrong. The fields were read as the kind you asked for, on your word: have a person look |
 | `retake` | `identify.reason` is `no_text`, or the fields failed with `no_text` | Nothing could be read: ask for a better picture |
 | `tryLater` | The fields failed and get.ocr says `retryable` (its model busy or down) | Keep the photo and send it again later |
+
+`ocr.analyse(shot, model: 'never')` keeps get.ocr's language model out of the
+call: a form is still read by position (`readBy` "labels"), and a paper only
+the model could read comes back as `ExtractFailed` with error `needs_model`
+(not retryable: send it again without `model` to let the model read it).
+`r.timings` says how long each step took (`pictureMs`, `fieldsMs`, `modelMs`,
+`totalMs`).
 
 An answer for which only `identify` was asked (`want: ['identify']`) is
 `accept` when the paper is the one expected. Every key of the answer, known to

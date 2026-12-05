@@ -34,6 +34,11 @@ _HINT = {
              "description": "A hint: which side of the document the picture shows. Accepted and not used yet: "
                             "both sides of a card are read the same way. Any other value is ignored"},
 }
+_MODEL = {"type": "string", "enum": ["auto", "never"], "default": "auto",
+          "description": "'never': the language model is not asked in this call. A form (MyKad, a licence, a road tax "
+                         "disc ...) is still read by position (read_by \"labels\"); a document only the model could read "
+                         "is refused by /v1/extract with 422 needs_model, and by /v1/analyse with extract.status "
+                         "\"failed\", error \"needs_model\". Not with engine=glm or vision"}
 _FILE_BODY = {
     "requestBody": {"required": True, "content": {
         "multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {
@@ -70,6 +75,7 @@ _FILE_BODY = {
                       "description": "Also read QR codes and barcodes on every page (extraction always looks for them)"},
             "include_text": {"type": "boolean", "default": False,
                              "description": "Extraction only: also return the full text that was read"},
+            "model": _MODEL,
             "external_ref": {"type": "string",
                              "description": "Your own id for this document (at most 200 characters). It is kept with "
                                             "a job, and with the line every reading leaves in the record of "
@@ -80,7 +86,7 @@ _FILE_BODY = {
             "file": {"type": "string", "description": "The file, base64 encoded"},
             "pages": {"type": "string"}, "detail": {"type": "string", "enum": ["lines", "text"]},
             "force_ocr": {"type": "boolean"}, "type": {"type": "string"}, "include_text": {"type": "boolean"},
-            "external_ref": {"type": "string"},
+            "external_ref": {"type": "string"}, "model": _MODEL,
             **_HINT,
         }}},
     }},
@@ -93,7 +99,7 @@ def _truthy(v) -> bool:  # noqa: ANN001
 
 # the options read as text. A JSON body may send one as a number; a list, an object or true is refused, where a
 # hint (document_type, side) or a field this service does not know is passed over whatever it holds
-_TEXT = ("pages", "detail", "engine", "task", "type")
+_TEXT = ("pages", "detail", "engine", "task", "type", "model")
 # the other options that take one value (a switch, or your own id): a list or an object in its place is refused,
 # not turned into text and kept, or read as false
 _ONE = ("external_ref", "pdf_password", "force_ocr", "include_text", "codes", "split", "marks")
@@ -182,15 +188,17 @@ def _ref(fields: dict) -> Optional[str]:
     return str(ref)[:200] if ref else None
 
 
-async def read_input(request: Request) -> tuple[bytes, dict, Optional[str]]:
+async def read_input(request: Request, model_option: bool = True) -> tuple[bytes, dict, Optional[str]]:
     """The uploaded file, the reading options and external_ref, from a
-    multipart form or a JSON body with the file in base64."""
+    multipart form or a JSON body with the file in base64. `model_option` False: the form's `model`
+    is no option of the reading (the console's Try it names an installed model with it)."""
     data, fields = await read_fields(request)
     options = service.clean_options(fields.get("pages"), fields.get("detail"), _truthy(fields.get("force_ocr", False)),
                                     fields.get("type"), _truthy(fields.get("include_text", False)),
                                     fields.get("fields"), _truthy(fields.get("codes", False)),
                                     _truthy(fields.get("split", False)), fields.get("engine"), fields.get("task"),
-                                    _truthy(fields.get("marks", False)))
+                                    _truthy(fields.get("marks", False)),
+                                    fields.get("model") if model_option else None)
     hint = hints.clean(fields.get("document_type"), fields.get("document_name"), fields.get("side"))
     if hint:  # what the sender knows the document to be: never refused, used where it saves work
         options["hint"] = hint
@@ -262,6 +270,8 @@ async def _now(db: Session, client: ApiClient, data: bytes, options: dict, kind:
         db.commit()
         raise
     service.record_usage(db, client.id, kind, True, len(result["pages"]), len(data), result["duration_ms"])
+    if kind == "extract":
+        service.note_if_slow("/v1/extract", result, options.get("extract"))
     service.record_document(db, client.id, "sync", result, external_ref=ref)  # what kind it was, never its content
     service.apply_corrections(db, client.id, result)
     service.note_duplicates(db, client.id, data, result)
@@ -380,7 +390,7 @@ _EXPECT = {"type": "array", "items": {"type": "string", "enum": _KINDS},
 _WANT = {"type": "array", "items": {"type": "string", "enum": list(service.WANTS)},
          "description": "What to answer with: `identify` (always given), `read` (the text, as POST /v1/ocr gives "
                         "it), `extract` (the fields). Sent as `expect` is. Left out: `identify,extract`"}
-_SHARED = ("file", "pages", "detail", "pdf_password", "force_ocr", "engine", "marks", "codes", "external_ref")
+_SHARED = ("file", "pages", "detail", "pdf_password", "force_ocr", "engine", "marks", "codes", "external_ref", "model")
 _ANALYSE_BODY = {
     "requestBody": {"required": True, "content": {
         "multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {
@@ -389,7 +399,8 @@ _ANALYSE_BODY = {
         "application/json": {"schema": {"type": "object", "required": ["file"], "properties": {
             "file": {"type": "string", "description": "The file, base64 encoded"}, "expect": _EXPECT, "want": _WANT,
             "pages": {"type": "string"}, "detail": {"type": "string", "enum": ["lines", "text"]},
-            "force_ocr": {"type": "boolean"}, "codes": {"type": "boolean"}, "external_ref": {"type": "string"}}}},
+            "force_ocr": {"type": "boolean"}, "codes": {"type": "boolean"}, "external_ref": {"type": "string"},
+            "model": _MODEL}}},
     }},
 }
 # options of the other calls that this one does not take, each with what to send or call instead
@@ -456,7 +467,8 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
     want = service.clean_want(*_several(fields, "want"))
     options = service.clean_options(fields.get("pages"), fields.get("detail"), _truthy(fields.get("force_ocr", False)),
                                     codes=_truthy(fields.get("codes", False)), reader=fields.get("engine"),
-                                    task=fields.get("task"), find_marks=_truthy(fields.get("marks", False)))
+                                    task=fields.get("task"), find_marks=_truthy(fields.get("marks", False)),
+                                    model=fields.get("model"))
     if options["task"] != "text":
         raise ApiError(422, "bad_task", "this call reads a document's text: leave 'task' out")
     ref = _ref(fields)
@@ -468,6 +480,7 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
         service.record_usage(db, client.id, usage, False, 0, len(data), 0)
         db.commit()
         raise
+    service.note_if_slow("/v1/analyse", result, expected or "auto")
     part = result.get("extract") or {}
     failed = part.get("status") == "failed"  # the fields were asked for and could not be had: counted as a failure,
     service.record_usage(db, client.id, usage, not failed, result["pages_read"], len(data), result["duration_ms"])  # work and all

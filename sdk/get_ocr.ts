@@ -40,6 +40,10 @@ export interface OcrOptions {
   marks?: boolean;
   /** Your own reference, returned with a queued job and its webhook. */
   externalRef?: string;
+  /** "never": the language model is not asked in this call. A form (MyKad, a licence ...) is still read by position
+   *  (read_by "labels"); a document only the model could read is refused by extract() with 422 "needs_model", and
+   *  analyse() answers extract.status "failed", error "needs_model". Not with a vision engine. Default "auto". */
+  model?: "auto" | "never";
   /** Give up after this many milliseconds. Default 90 000: Cloudflare ends a request at 100 s. */
   timeoutMs?: number;
 }
@@ -127,6 +131,17 @@ export interface OcrCheck {
   detail: string;
 }
 
+/** How long each step of a reading took, in whole milliseconds. */
+export interface Timings {
+  /** Reading the picture: recognising it, its text and the checks on it. */
+  picture_ms: number;
+  /** Reading the fields from that text, the model's part included. */
+  fields_ms: number;
+  /** Time with the language model, the wait for its turn included. 0 when it was not asked (read_by "labels"). */
+  model_ms: number;
+  total_ms: number;
+}
+
 export interface ExtractResult {
   /** The kind the fields were read as. With type "custom", "table" or "table_grid" it is that word, and "other"
    *  where the model found none of the sales kinds: see identified_type. */
@@ -148,6 +163,11 @@ export interface ExtractResult {
   evidence?: Record<string, string>;
   sources?: Record<string, unknown>;
   text?: string;
+  /** "labels" (a form read by position, no model), "table", or "model" (only where no reader by position could). */
+  read_by?: string;
+  model_calls?: number;
+  duration_ms?: number;
+  timings?: Timings;
   [more: string]: unknown;
 }
 
@@ -203,6 +223,7 @@ export interface AnalyseResult {
   /** When this key first sent the same file, if it has. */
   duplicate_file_first_seen: string | null;
   duration_ms: number;
+  timings: Timings;
   [more: string]: unknown;
 }
 
@@ -353,6 +374,7 @@ export class GetOcr {
     set("force_ocr", o.forceOcr);
     set("marks", o.marks);
     set("external_ref", o.externalRef);
+    set("model", o.model === "auto" ? undefined : o.model);
     set("type", o.type);
     set("split", o.split);
     set("include_text", o.includeText);

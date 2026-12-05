@@ -282,7 +282,7 @@ def list_documents(limit: int = 100, db: Session = Depends(get_db)):
 @router.post("/try")
 async def try_it(request: Request):
     """Read a file from the console. Not stored and not counted as usage."""
-    data, options, _ = await read_input(request)
+    data, options, _ = await read_input(request, model_option=False)
     if request.headers.get("content-type", "").lower().startswith("multipart/"):
         from .. import llm
         llm.use_model((await request.form()).get("model"))  # try another installed model for this one reading

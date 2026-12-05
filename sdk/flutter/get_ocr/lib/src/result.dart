@@ -150,7 +150,8 @@ class ExtractSkipped extends ExtractPart {
 class ExtractFailed extends ExtractPart {
   const ExtractFailed(this.error, this.message, this.retryable, {Map<String, dynamic> raw = const {}}) : super(raw);
 
-  /// "no_text", or why the model could not answer.
+  /// "no_text", "needs_model" (sent with `model: 'never'` and the paper
+  /// could not be read by position), or why the model could not answer.
   final String error;
   final String message;
 
@@ -163,6 +164,32 @@ class ExtractUnknown extends ExtractPart {
   const ExtractUnknown(super.raw);
 }
 
+/// How long each step of the reading took, in whole milliseconds.
+class Timings {
+  const Timings({this.pictureMs = 0, this.fieldsMs = 0, this.modelMs = 0, this.totalMs = 0});
+
+  static Timings? fromJson(Object? v) {
+    if (v is! Map) return null;
+    return Timings(
+      pictureMs: _int(v['picture_ms']) ?? 0,
+      fieldsMs: _int(v['fields_ms']) ?? 0,
+      modelMs: _int(v['model_ms']) ?? 0,
+      totalMs: _int(v['total_ms']) ?? 0,
+    );
+  }
+
+  /// Reading the picture: recognising it, its text and the checks on it.
+  final int pictureMs;
+
+  /// Reading the fields from that text, the model's part included.
+  final int fieldsMs;
+
+  /// Time with get.ocr's language model, the wait for its turn included. 0
+  /// when it was not asked (a form read by position: `readBy` "labels").
+  final int modelMs;
+  final int totalMs;
+}
+
 class AnalyseResult {
   const AnalyseResult({
     required this.identify,
@@ -172,6 +199,7 @@ class AnalyseResult {
     this.pageCount,
     this.pagesRead,
     this.durationMs,
+    this.timings,
     this.raw = const {},
   });
 
@@ -186,6 +214,7 @@ class AnalyseResult {
       pageCount: _int(j['page_count']),
       pagesRead: _int(j['pages_read']),
       durationMs: _int(j['duration_ms']),
+      timings: Timings.fromJson(j['timings']),
       raw: j,
     );
   }
@@ -199,6 +228,9 @@ class AnalyseResult {
   final ReadPart? read;
   final List<String> want;
   final int? pageCount, pagesRead, durationMs;
+
+  /// How long each step took; null from a get.ocr older than this field.
+  final Timings? timings;
 
   /// The whole answer, every key included.
   final Map<String, dynamic> raw;

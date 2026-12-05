@@ -43,6 +43,42 @@ def time_left() -> Optional[float]:
     """The seconds this request's extraction calls still have; None where no moment was set."""
     moment = _deadline.get()
     return None if moment is None else moment - time.monotonic()
+
+
+# model=never: this request's reading may not ask the model at all (a form kind is then read by position or not at all)
+_forbidden = contextvars.ContextVar("extraction_forbidden", default=False)
+NEEDS_MODEL = "this document could not be read by position; send it again without model=never to let the model read it"
+
+
+def forbid(on: bool) -> None:
+    """Forbid (or allow again) every call to the model for the rest of this request."""
+    _forbidden.set(bool(on))
+
+
+def forbidden() -> bool:
+    return _forbidden.get()
+
+
+def needs_model() -> ApiError:
+    return ApiError(422, "needs_model", NEEDS_MODEL)
+
+
+# the seconds this request has spent in chat_json, the wait for the model's turn included. A list, so that a copy
+# of the context (a thread pool's) adds to the same count
+_spent = contextvars.ContextVar("extraction_spent", default=None)
+
+
+def start_timing() -> None:
+    """Count the time spent with the model from zero for this request."""
+    _spent.set([0.0])
+
+
+def model_ms() -> int:
+    """The milliseconds this request has spent with the model since start_timing (0 if it was not called)."""
+    spent = _spent.get()
+    return int(spent[0] * 1000) if spent else 0
+
+
 _status: tuple[float, bool] = (0.0, False)
 
 
@@ -120,7 +156,20 @@ def read_image(prompt: str, image: bytes, model: Optional[str] = None) -> str:
 
 
 def chat_json(system: str, user: str, schema: dict) -> dict:
-    """One answer from the model as JSON that follows `schema`."""
+    """One answer from the model as JSON that follows `schema`. Refused (needs_model) where this request
+    forbade the model, before any wait for its turn."""
+    if _forbidden.get():
+        raise needs_model()
+    began = time.monotonic()
+    try:
+        return _chat_json(system, user, schema)
+    finally:
+        spent = _spent.get()
+        if spent is not None:
+            spent[0] += time.monotonic() - began
+
+
+def _chat_json(system: str, user: str, schema: dict) -> dict:
     s = get_settings()
     if not s.llm_url:
         raise ApiError(503, "extraction_unavailable", "field extraction is turned off on this server (OCR_LLM_URL)")
