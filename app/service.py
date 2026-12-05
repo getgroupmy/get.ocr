@@ -267,13 +267,25 @@ def extract_fields(data: bytes, options: dict, max_pages: int) -> dict:
     started = time.monotonic()
     llm.start_timing()
     llm.forbid(options.get("model") == "never")
+    spent: dict = {}
     try:
-        return _extract_fields(data, options, max_pages, started)
+        return _extract_fields(data, options, max_pages, started, spent)
+    except ApiError as exc:
+        _time_failure(exc, started, spent)
+        raise
     finally:
         llm.forbid(False)  # a job's worker thread reads the next job in the same context
 
 
-def _extract_fields(data: bytes, options: dict, max_pages: int, started: float) -> dict:
+def _time_failure(exc: ApiError, started: float, spent: dict) -> None:
+    """Keep on a refused or failed reading how long it took, for the slow-read line (note_slow_failure)."""
+    from . import llm
+    timings = {"picture_ms": _ms(spent["picture"])} if "picture" in spent else {}
+    timings.update(model_ms=llm.model_ms(), total_ms=_ms(time.monotonic() - started))
+    exc.timings = timings
+
+
+def _extract_fields(data: bytes, options: dict, max_pages: int, started: float, spent: dict) -> dict:
     from . import llm
     if options.get("extract") == "table_grid":
         out = table_grids(data, options, max_pages)
@@ -292,7 +304,7 @@ def _extract_fields(data: bytes, options: dict, max_pages: int, started: float) 
                        "or the model is not installed")
     began = time.monotonic()
     ocr = recognise(data, {**options, "detail": "lines", "codes": "some", "naming_pages": True}, max_pages)
-    picture = time.monotonic() - began
+    picture = spent["picture"] = time.monotonic() - began
     fields = 0.0
     look = ocr.pop("naming_pages")  # the pages as they were looked at to name the document: with a vision reader,
     # the standard reader's lines of the same pictures. The values are read from `pages`, the reader that was asked for.
@@ -362,6 +374,15 @@ def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
     from . import llm
     started = time.monotonic()
     llm.start_timing()
+    try:
+        return _analyse(data, options, asked, max_pages, started)
+    except ApiError as exc:
+        _time_failure(exc, started, {})
+        raise
+
+
+def _analyse(data: bytes, options: dict, asked: dict, max_pages: int, started: float) -> dict:
+    from . import llm
     want, expected = asked["want"], asked.get("expect")
     extracting = "extract" in want
     fields = 0.0
@@ -453,8 +474,32 @@ def _note_if_slow(route: str, result: dict, asked) -> None:  # noqa: ANN001
     pages = result.get("pages_read", len(result.get("pages") or []))
     asked = ",".join(kind(a) for a in asked) if isinstance(asked, (list, tuple)) else kind(asked)
     timed = {k: int(timings[k]) for k in ("picture_ms", "fields_ms", "model_ms", "total_ms") if k in timings}
-    log.warning("slow read: route=%s type=%s read_as=%s read_by=%s model_calls=%s pages=%s timings=%s",
-                route, asked, read_as, read_by, calls, pages, timed)
+    failed = part.get("error") if part.get("status") == "failed" else None  # analyse: the fields could not be had
+    log.warning("slow read: route=%s type=%s read_as=%s read_by=%s model_calls=%s pages=%s timings=%s%s",
+                route, asked, read_as, read_by, calls, pages, timed, f" error={_code(failed)}" if failed else "")
+
+
+def _code(value) -> str:  # noqa: ANN001 - an error code is a word of ours; anything else is not written out
+    return value if isinstance(value, str) and value.replace("_", "").isalnum() and len(value) <= 40 else "?"
+
+
+def note_slow_failure(route: str, exc: ApiError, asked, elapsed: float) -> None:  # noqa: ANN001
+    """The slow-read line of a reading that ended in an error (a model that was too slow, needs_model ...):
+    the call, the type asked for, the error code and how long it took. Never the message, a text or a value."""
+    try:
+        limit = get_settings().slow_read_seconds
+        timings = dict(getattr(exc, "timings", None) or {})
+        timings.setdefault("total_ms", _ms(elapsed))
+        if limit <= 0 or timings["total_ms"] <= limit * 1000:
+            return
+        def kind(value):  # noqa: ANN001, ANN202
+            return value if value is None or value in extract.TYPES or value in NOT_A_KIND else "?"
+        asked = ",".join(kind(a) for a in asked) if isinstance(asked, (list, tuple)) else kind(asked)
+        timed = {k: int(timings[k]) for k in ("picture_ms", "model_ms", "total_ms") if k in timings}
+        log.warning("slow read: route=%s type=%s error=%s status=%s timings=%s",
+                    route, asked, _code(exc.code), int(exc.status), timed)
+    except Exception:  # noqa: BLE001 - only a log line
+        log.warning("slow read: the line could not be written for route=%s", route)
 
 
 # values of `document_type` that are no kind of document: the `type` values that say how to read one, and
