@@ -64,6 +64,17 @@ def test_a_lender_printed_for_the_financier_is_still_read():
     assert vehicle(("Hire Purchase Owner / Pemilik Sewa Beli : " + bank, 60, 200)) == {"financier_name": bank}
 
 
+def test_the_label_s_own_words_as_schedules_spell_them_are_never_the_financier():
+    bank = "NORTHWIND BANK BERHAD"
+    # the Malay word misspelt, the lender on the line under the label
+    assert vehicle(("Hire Purchase Owner / Permilik Sewa Beli", 60, 200), (bank, 62, 235)) == {"financier_name": bank}
+    # the leasing company's label, the lender beside it
+    assert vehicle(("Sewa beli / Syarikat menyewa / Majikan", 60, 200), (bank, 560, 200)) == {"financier_name": bank}
+    assert vehicle(("Hire Purchase/Leasing Company/Employer", 60, 200), (bank, 560, 200)) == {"financier_name": bank}
+    # the label's words alone still name no financier
+    assert vehicle(("Sewa beli / Syarikat menyewa / Majikan", 60, 200), ("NORTHWIND GENERAL INSURANCE BERHAD", 60, 240)) == {}
+
+
 # --- a label's item number --------------------------------------------------------------------------
 def test_the_next_label_s_item_number_is_no_seat_count_nor_engine_size():
     assert vehicle(("15 Cubic Capacity 16 Seating Capacity 17 Year of Make", 60, 200), ("1998 2019", 60, 235)) == {}
@@ -393,3 +404,9 @@ def test_a_dash_on_the_next_label_s_row_under_a_long_label_does_not_cancel_its_v
         assert vehicle(*body) == {"engine_capacity_cc": "1998"}, body
     # a dash beside the label itself still says there is none
     assert vehicle(("Hire Purchase Owner / (Pemilik Sewa Beli)", 94, 600), ("-", 700, 600), ("NORTHWIND BANK BHD", 94, 640)) == {}
+
+
+def test_a_label_in_two_languages_over_two_lines_keeps_the_value_set_between_them():
+    # "Cubic Capacity" over "Keupayaan Enjin", the value a little higher than the second line, a premium column beside
+    assert vehicle(("Cubic Capacity", 60, 400), ("Keupayaan Enjin", 60, 431), ("1496 CC", 530, 422),
+                   ("Year of Manufacture", 60, 470), ("2019", 530, 470)) == {"engine_capacity_cc": "1496", "year_made": "2019"}

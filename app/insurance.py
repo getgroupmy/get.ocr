@@ -212,7 +212,9 @@ _LABEL_TAIL = {
                       r"\s*[a-z][a-z .'/&-]{0,40}\)|\)|"
                       r"\(?\s*(?:if\s*any|jika\s*ada|name\s*of\s*(?:the\s*)?financiers?|nama(?:\s*syarikat)?|financiers?|"
                       r"bank\s*/\s*finance\s*company|syarikat\s*kewangan|owners?|company|co\b\.?(?![-\w])|leasing|"
-                      r"pem\w{3,6}|syarikat|employer'?s?|loan|pinjaman|majikan|oleh)\s*\)?",
+                      # the label's Malay word as schedules spell it, misspelt too ("Permilik"), and the leasing company's
+                      # ("Syarikat menyewa" / "penyewa")
+                      r"per?m\w{3,6}|syarikat|employer'?s?|loan|pinjaman|majikan|oleh|me?n?yewa|penyewa)\s*\)?",
 }
 # what else a schedule prints as a label: a value is never looked for past the next label on its row
 # the units an engine's size is given in besides the cubic centimetre: units, not labels, so that "1500 WATT"
@@ -453,9 +455,11 @@ def _cc_said(text: str) -> Optional[str]:
     return _cc(text) if re.search(r"\d\s*c\.?\s?c\b\.?$", text, re.I) else None
 
 
-def _the_one_above_s(value: str, ln: dict, box: tuple, placed: list, row_of: dict, width: float) -> bool:
+def _the_one_above_s(value: str, ln: dict, box: tuple, placed: list, row_of: dict, width: float, field: str = "") -> bool:
     """Whether a value belongs to the label of `VEHICLE` on the row above `ln`, in its column: that label carries
-    nothing on its own line or to its right, and the value has the shape its value must have."""
+    nothing on its own line or to its right, and the value has the shape its value must have. A label of the same
+    field above is the same label in its other language ("Cubic Capacity" over "Keupayaan Enjin", the value set
+    between the two lines): the value is this field's either way."""
     for up, b, t in placed:
         if row_of[id(up)] != row_of[id(ln)] - 1 or abs(b[0] - box[0]) >= 0.06 * width:
             continue
@@ -464,7 +468,7 @@ def _the_one_above_s(value: str, ln: dict, box: tuple, placed: list, row_of: dic
         for name, label, shape in VEHICLE:
             m = re.search(label, t, re.I)
             if m and _own_value(t[m.end():], re.compile("(?:%s|%s)" % (label, _LABEL_TAIL[name]), re.I)) == ("", False):
-                return shape(value) is not None
+                return name != field and shape(value) is not None
     return False
 
 
@@ -528,7 +532,7 @@ def _vehicle(placed: list, row_of: dict, width: float) -> dict:
             for n, ((_, top), t) in enumerate(right):
                 value, ends = _own_value(t, own, numbered)
                 if value or ends:  # the first piece that carries anything
-                    if value and top < box[1] - 0.2 * height and _the_one_above_s(value, ln, box, placed, row_of, width):
+                    if value and top < box[1] - 0.2 * height and _the_one_above_s(value, ln, box, placed, row_of, width, name):
                         beside = beside[:n]
                     break
             # under the label, row by row; on a row, the piece nearest the label's left edge (not the first by its text)
