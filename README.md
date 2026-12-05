@@ -1168,7 +1168,9 @@ model always reads (`invoice`, `driver_card` ...) and before any wait for the mo
 `/v1/analyse` takes it too and then gives `extract: {"status": "failed", "error": "needs_model",
 "retryable": false}`, with `identify` whole. `/v1/jobs` takes it as `/v1/extract` does (the job then
 fails with `needs_model`); with `split=true` each document that needed the model carries the error
-on its own, as any document of the file that could not be read does. Any other value is refused
+on its own, as any document of the file that could not be read does. A bank or card statement
+whose transactions are read by position (from its table) still needs the model for its header (the
+account, the period, the balances), so it too is refused with `needs_model`. Any other value is refused
 with 422 `bad_request`, and so is `model=never` with `engine=glm` or `vision`, which read the page
 with a vision model.
 
@@ -1188,6 +1190,8 @@ whole milliseconds:
 
 `picture_ms + fields_ms` is at most `total_ms`; the rest is naming the document and putting the
 answer together. A file of several documents (`split=true`) has one `timings` for the whole call.
+With `type=table_grid` the whole reading of the table, its grid and cells included, is counted in
+`picture_ms`, and `fields_ms` is 0.
 In `/v1/analyse` it stands at the top level, next to `duration_ms`.
 
 **A slow reading leaves one line in the log.** A sync `/v1/extract` or `/v1/analyse` that takes
@@ -1197,9 +1201,18 @@ longer than `OCR_SLOW_READ_SECONDS` (default 8; 0 turns it off) logs one warning
 slow read: route=/v1/extract type=mykad read_as=mykad read_by=model model_calls=1 pages=1 timings={'picture_ms': 2310, 'fields_ms': 6120, 'model_ms': 6090, 'total_ms': 8480}
 ```
 
-It names the call, the type asked for (`expect` for `/v1/analyse`), what the document was read as
-and how, its model calls, its pages and its timings: never any text, field value, file name or
-`external_ref`.
+It names the call, the type asked for (`expect` for `/v1/analyse`; `auto` when none was given),
+what the document was read as and how, its model calls, its pages and its timings: never any text,
+field value, file name or `external_ref`. A reading that ends in an error (the model too slow or
+down, `needs_model` ...) leaves its line too, with the error code and the time it took, as far as
+it got:
+
+```
+slow read: route=/v1/extract type=mykad error=extraction_timeout status=504 timings={'picture_ms': 2310, 'model_ms': 6000, 'total_ms': 8420}
+```
+
+In `/v1/analyse`, where a part that failed does not fail the call, the line ends with that part's
+`error=` (for example `error=needs_model`).
 
 ### One call: what a document is, whether it is the one asked for, and what it says
 

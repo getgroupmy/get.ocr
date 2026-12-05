@@ -223,3 +223,79 @@ def test_the_slow_read_setting_is_eight_seconds_unless_set(monkeypatch):
     assert Settings().slow_read_seconds == 8.0
     monkeypatch.setenv("OCR_SLOW_READ_SECONDS", "2.5")
     assert Settings().slow_read_seconds == 2.5
+
+
+# --- what the reviewer's mutations showed untested --------------------------------------------------
+def test_the_time_turning_lines_into_fields_is_counted(client, api_key, need_engine, no_model, monkeypatch):
+    real = extract.run
+
+    def slow_run(*a, **k):
+        time.sleep(0.03)
+        return real(*a, **k)
+    monkeypatch.setattr(extract, "run", slow_run)
+    body = extract_now(client, api_key, photo(), type="mykad").json()
+    assert body["read_by"] == "labels" and body["timings"]["fields_ms"] >= 30 and body["timings"]["model_ms"] == 0
+    sane(body["timings"])
+
+
+def test_a_type_only_the_model_reads_is_refused_before_the_picture_is_read(client, api_key, no_model, monkeypatch):
+    def never(*a, **k):
+        raise AssertionError("the picture was read")
+    monkeypatch.setattr(service, "recognise", never)
+    for kind in ("invoice", "driver_card"):
+        r = extract_now(client, api_key, synth.image_bytes(LETTER, "JPEG"), type=kind, model="never")
+        assert (r.status_code, r.json()["error"]) == (422, "needs_model"), kind
+    assert not llm.forbidden()
+
+
+def test_the_slow_line_writes_no_kind_a_page_printed(caplog):
+    # read_as comes from the page's own words in some readers: only a catalogue name is written out
+    result = {"document_type": "LIM AH KOW 850412-10-5759", "read_by": "JALAN AMPANG", "model_calls": 0, "pages": [{}],
+              "timings": {"picture_ms": 9000, "fields_ms": 1, "model_ms": 0, "total_ms": 9100}}
+    split = {"documents": [{"document_type": "mykad", "read_by": "labels"}, {"document_type": "SECRET CO SDN BHD"}],
+             "pages": [{}, {}], "timings": result["timings"]}
+    with caplog.at_level(logging.WARNING, logger="ocr.service"):
+        service.note_if_slow("/v1/extract", result, "NOT A TYPE 850412")
+        service.note_if_slow("/v1/extract", split, ["mykad", "SECRET"])
+    lines = [rec.getMessage() for rec in caplog.records if rec.getMessage().startswith("slow read")]
+    assert len(lines) == 2
+    assert "type=? read_as=? read_by=?" in lines[0]
+    assert "type=mykad,? read_as=['mykad', '?'] read_by=['labels', None]" in lines[1]
+    for value in ("LIM", "850412", "JALAN", "SECRET", "NOT A TYPE"):
+        assert all(value not in line for line in lines), value
+
+
+def test_a_slow_reading_that_fails_leaves_its_line_too(client, api_key, need_engine, no_model, monkeypatch, caplog):
+    monkeypatch.setattr(get_settings(), "slow_read_seconds", 0.001)
+    letter = synth.image_bytes(LETTER, "JPEG")
+    with caplog.at_level(logging.WARNING, logger="ocr.service"):
+        r = extract_now(client, api_key, letter, name="lim-ah-kow.jpg", model="never", external_ref="ref-SECRET-44")
+    assert (r.status_code, r.json()["error"]) == (422, "needs_model")
+    lines = [rec.getMessage() for rec in caplog.records if rec.getMessage().startswith("slow read")]
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert "route=/v1/extract" in line and "type=auto" in line and "error=needs_model" in line and "status=422" in line
+    assert "'picture_ms'" in line and "'model_ms': 0" in line and "'total_ms'" in line
+    assert "lim-ah-kow" not in line and "ref-SECRET" not in line and "position" not in line  # nor the message
+    # analyse: the fields failed, the call did not; its line says so
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ocr.service"):
+        assert send(client, api_key, CARD, expect="driver_card", model="never").status_code == 200
+    line = next(rec.getMessage() for rec in caplog.records if rec.getMessage().startswith("slow read"))
+    assert "route=/v1/analyse" in line and "type=driver_card" in line and line.endswith(" error=needs_model")
+
+
+def test_a_model_that_times_out_leaves_the_slow_line(client, api_key, need_engine, monkeypatch, caplog):
+    monkeypatch.setattr(get_settings(), "slow_read_seconds", 0.001)
+    monkeypatch.setattr(llm, "ready", lambda *a, **k: True)
+
+    def post(*a, **k):
+        time.sleep(0.02)
+        raise llm.httpx.ReadTimeout("slow")
+    monkeypatch.setattr(llm.httpx, "post", post)
+    with caplog.at_level(logging.WARNING, logger="ocr.service"):
+        r = extract_now(client, api_key, synth.image_bytes(LETTER, "JPEG"), type="invoice")
+    assert r.status_code >= 500, r.text
+    line = next(rec.getMessage() for rec in caplog.records if rec.getMessage().startswith("slow read"))
+    assert "type=invoice" in line and f"error={r.json()['error']}" in line and f"status={r.status_code}" in line
+    assert "'model_ms'" in line

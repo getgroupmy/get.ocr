@@ -263,15 +263,18 @@ async def ocr_now(request: Request, client: ApiClient = Depends(require_client),
 
 
 async def _now(db: Session, client: ApiClient, data: bytes, options: dict, kind: str, ref: Optional[str] = None) -> dict:
+    began = time.monotonic()
     try:
         result = await run_in_threadpool(service.run, data, options, get_settings().sync_max_pages)
-    except ApiError:
+    except ApiError as exc:
+        if kind == "extract":
+            service.note_slow_failure("/v1/extract", exc, options.get("extract") or "auto", time.monotonic() - began)
         service.record_usage(db, client.id, kind, False, 0, len(data), 0)
         db.commit()
         raise
     service.record_usage(db, client.id, kind, True, len(result["pages"]), len(data), result["duration_ms"])
     if kind == "extract":
-        service.note_if_slow("/v1/extract", result, options.get("extract"))
+        service.note_if_slow("/v1/extract", result, options.get("extract") or "auto")
     service.record_document(db, client.id, "sync", result, external_ref=ref)  # what kind it was, never its content
     service.apply_corrections(db, client.id, result)
     service.note_duplicates(db, client.id, data, result)
@@ -474,9 +477,11 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
     ref = _ref(fields)
     asked = {"want": want, "expect": expected, "answer_by": time.monotonic() + get_settings().analyse_seconds}
     usage = "extract" if "extract" in want else "sync"
+    began = time.monotonic()
     try:
         result = await run_in_threadpool(service.analyse, data, options, asked, get_settings().sync_max_pages)
-    except ApiError:
+    except ApiError as exc:
+        service.note_slow_failure("/v1/analyse", exc, expected or "auto", time.monotonic() - began)
         service.record_usage(db, client.id, usage, False, 0, len(data), 0)
         db.commit()
         raise
