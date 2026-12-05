@@ -389,7 +389,7 @@ def test_a_form_is_named_and_read_by_its_labels_in_one_go(analysed, fake_model):
     answers, prompts = fake_model
     out = analysed(cells(CERTIFICATE), expect=["vehicle_registration"])
     assert list(out) == ["want", "identify", "extract", "engine", "kind", "file", "page_count", "pages_read", "pages", "codes",
-                         "einvoice", "duration_ms"]
+                         "einvoice", "duration_ms", "timings"]
     assert out["want"] == ["identify", "extract"] and said(out["identify"]) == ("vehicle_registration", "form", True)
     part = out["extract"]
     assert (part["status"], part["read_as"], part["read_by"], part["model_calls"]) == ("done", "vehicle_registration", "labels", 0)
@@ -884,7 +884,7 @@ def test_one_call_names_a_picture_checks_it_and_reads_it(client, api_key, need_e
     assert r.status_code == 200, r.text
     body = r.json()
     assert list(body) == ["want", "identify", "extract", "engine", "kind", "file", "page_count", "pages_read", "pages", "codes",
-                          "einvoice", "duration_ms", "duplicate_file_first_seen"]
+                          "einvoice", "duration_ms", "timings", "duplicate_file_first_seen"]
     assert body["identify"] == {
         "type": "vehicle_registration", "label": VEHICLE_LABEL, "layout": "vehicle_ownership_certificate",
         "layout_label": extract.layout_label("vehicle_registration", "vehicle_ownership_certificate"), "named_by": "form", "page": 1,

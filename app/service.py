@@ -24,14 +24,27 @@ log = logging.getLogger("ocr.service")
 DETAILS = ("lines", "text")
 READERS = ("standard", "detect", "jawi", "arabic", "tamil", "thai", "glm", "vision")
 VISION = ("glm", "vision")
+MODELS = ("auto", "never")  # model=never: the language model is not asked in this call
+
+
+def clean_model(value) -> str:  # noqa: ANN001
+    """The `model` option: "auto" (the model reads what no reader by position can) or "never"."""
+    model = (value if isinstance(value, str) else "auto" if value is None else repr(value)).strip().lower() or "auto"
+    if model not in MODELS:
+        raise ApiError(422, "bad_request", "model must be 'auto' or 'never'")
+    return model
 
 
 def clean_options(pages: Optional[str], detail: Optional[str], force_ocr: bool, extract_type: Optional[str] = None,
                   include_text: bool = False, fields=None, codes: bool = False, split: bool = False,  # noqa: ANN001
-                  reader: Optional[str] = None, task: Optional[str] = None, find_marks: bool = False) -> dict:
+                  reader: Optional[str] = None, task: Optional[str] = None, find_marks: bool = False,
+                  model: Optional[str] = None) -> dict:
     reader = (reader or "standard").strip().lower()
     if reader not in READERS:
         raise ApiError(422, "bad_engine", "engine must be one of: " + ", ".join(READERS))
+    model = clean_model(model)
+    if model == "never" and reader in VISION:
+        raise ApiError(422, "bad_request", f"engine={reader} reads the page with a vision model: leave model=never out")
     task = (task or "text").strip().lower()
     if task not in vision.TASKS:
         raise ApiError(422, "bad_task", "task must be one of: " + ", ".join(vision.TASKS))
@@ -48,7 +61,7 @@ def clean_options(pages: Optional[str], detail: Optional[str], force_ocr: bool, 
         raise ApiError(422, "bad_fields", "type=custom needs 'fields': the values to find in the document")
     return {"pages": (pages or "").strip()[:200] or None, "detail": detail, "force_ocr": bool(force_ocr),
             "extract": extract_type, "include_text": bool(include_text), "fields": wanted, "codes": bool(codes),
-            "split": bool(split), "engine": reader, "task": task, "marks": bool(find_marks)}
+            "split": bool(split), "engine": reader, "task": task, "marks": bool(find_marks), "model": model}
 
 
 def recognise(data: bytes, options: dict, max_pages: int) -> dict:
@@ -243,21 +256,44 @@ def table_grids(data: bytes, options: dict, max_pages: int) -> dict:
                 "duration_ms": int((time.monotonic() - started) * 1000)}
 
 
+def _ms(seconds: float) -> int:
+    return int(seconds * 1000)
+
+
 def extract_fields(data: bytes, options: dict, max_pages: int) -> dict:
-    """Read the document, then have the local model turn the text into fields."""
+    """Read the document, then have the local model turn the text into fields. With model=never the
+    model is not asked: a document no reader by position can read is refused (needs_model)."""
+    from . import llm
+    started = time.monotonic()
+    llm.start_timing()
+    llm.forbid(options.get("model") == "never")
+    try:
+        return _extract_fields(data, options, max_pages, started)
+    finally:
+        llm.forbid(False)  # a job's worker thread reads the next job in the same context
+
+
+def _extract_fields(data: bytes, options: dict, max_pages: int, started: float) -> dict:
     from . import llm
     if options.get("extract") == "table_grid":
-        return table_grids(data, options, max_pages)
+        out = table_grids(data, options, max_pages)
+        total = _ms(time.monotonic() - started)
+        out["timings"] = {"picture_ms": out["duration_ms"], "fields_ms": 0, "model_ms": 0, "total_ms": total}
+        return out
     # A table and the forms this service knows (an identity card, a licence, a road tax disc ...) are read by
     # position, without the model: with the model server down they are still read, and it is asked for, and
     # found missing, only where no reader by position answers. Any other kind needs it from the start.
     by_position = (options.get("extract") or "auto") in ("table", "auto") or options.get("extract") in extract.FORMS
+    if not by_position and llm.forbidden():
+        raise llm.needs_model()
     if not by_position and not llm.ready():
         raise ApiError(503, "extraction_unavailable",
                        "field extraction is not available: the model server on this machine is not answering, "
                        "or the model is not installed")
-    started = time.monotonic()
+    began = time.monotonic()
     ocr = recognise(data, {**options, "detail": "lines", "codes": "some", "naming_pages": True}, max_pages)
+    picture = time.monotonic() - began
+    fields = 0.0
     look = ocr.pop("naming_pages")  # the pages as they were looked at to name the document: with a vision reader,
     # the standard reader's lines of the same pictures. The values are read from `pages`, the reader that was asked for.
     texts = [engine.layout_columns(p["lines"]) if p["lines"] else p["text"] for p in ocr["pages"]]
@@ -266,16 +302,21 @@ def extract_fields(data: bytes, options: dict, max_pages: int) -> dict:
         documents = []
         for group in extract.split_pages(texts):
             numbers = [ocr["pages"][i]["page"] for i in group]
+            began = time.monotonic()
             try:
                 one = extract.run([ocr["pages"][i] for i in group], [texts[i] for i in group], kind, options.get("fields"),
                                   [look[i] for i in group])
             except ApiError as exc:  # one unreadable document does not lose the others
                 one = {"error": exc.code, "message": exc.message}
+            finally:
+                fields += time.monotonic() - began
             documents.append(name_document({"pages": numbers, **one}, [look[i] for i in group], [texts[i] for i in group]))
         out = {"documents": documents}  # each document is named; the file as a whole is not
     else:
-        out = name_document(extract.run(ocr["pages"], texts, kind, options.get("fields"), look), look, texts,
-                            ocr["document_type"])
+        began = time.monotonic()
+        got = extract.run(ocr["pages"], texts, kind, options.get("fields"), look)
+        fields = time.monotonic() - began
+        out = name_document(got, look, texts, ocr["document_type"])
     out.update(engine=ocr["engine"], kind=ocr["kind"], page_count=ocr["page_count"], file=ocr["file"],
                pages=[{k: p.get(k) for k in ("page", "width", "height", "source", "confidence", "quality", "rotated",
                                              "checkboxes", "stamps", "signatures", "preview") if k in p}
@@ -284,7 +325,9 @@ def extract_fields(data: bytes, options: dict, max_pages: int) -> dict:
     out["einvoice"] = codes.einvoice(out["codes"])
     if options.get("include_text"):
         out["text"] = ocr["text"]
-    out["duration_ms"] = int((time.monotonic() - started) * 1000)
+    out["duration_ms"] = _ms(time.monotonic() - started)
+    out["timings"] = {"picture_ms": _ms(picture), "fields_ms": _ms(fields), "model_ms": llm.model_ms(),
+                      "total_ms": out["duration_ms"]}
     return out
 
 
@@ -318,11 +361,14 @@ def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
     rest of the answer."""
     from . import llm
     started = time.monotonic()
+    llm.start_timing()
     want, expected = asked["want"], asked.get("expect")
     extracting = "extract" in want
+    fields = 0.0
     # read as a file sent for extraction is: every line with its place, the codes, an order list's ticks
     ocr = recognise(data, {**options, "detail": "lines", "codes": options.get("codes") or "some", "naming_pages": True,
                            "first_pages": True, "extract": "auto" if extracting else None, "hint": None}, max_pages)
+    picture = time.monotonic() - started
     look = ocr.pop("naming_pages")  # the pages as they are looked at to name the document (see extract_fields)
     named = extract.describe(look, [engine.layout_columns(p["lines"]) if p["lines"] else p["text"] for p in look], expected)
     out: dict = {"want": list(want), "identify": named}
@@ -339,6 +385,8 @@ def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
             out["extract"] = {"status": "skipped", "reason": "cannot_tell_which"}
         else:
             llm.answer_by(asked.get("answer_by"))
+            llm.forbid(options.get("model") == "never")
+            began = time.monotonic()
             try:
                 got = extract.run(ocr["pages"], texts, kind, None, look)
                 out["extract"] = {"status": "done", "read_as": got["document_type"], **{k: got[k] for k in _PART}}
@@ -350,7 +398,9 @@ def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
                 out["extract"] = {"status": "failed", "error": "extraction_failed", "retryable": False,
                                   "message": "the fields of the document could not be read"}
             finally:
+                fields = time.monotonic() - began
                 llm.answer_by(None)
+                llm.forbid(False)
     if "read" in want:
         # the pages as POST /v1/ocr gives them: with their lines unless only text was asked for, and with
         # their codes only where codes were asked for
@@ -363,8 +413,40 @@ def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
                                              "checkboxes", "stamps", "signatures") if k in p} for p in ocr["pages"]])
     out["codes"] = [{"page": p["page"], **c} for p in ocr["pages"] for c in p.get("codes") or []]
     out["einvoice"] = codes.einvoice(out["codes"])
-    out["duration_ms"] = int((time.monotonic() - started) * 1000)
+    out["duration_ms"] = _ms(time.monotonic() - started)
+    out["timings"] = {"picture_ms": _ms(picture), "fields_ms": _ms(fields), "model_ms": llm.model_ms(),
+                      "total_ms": out["duration_ms"]}
     return out
+
+
+def note_if_slow(route: str, result: dict, asked) -> None:  # noqa: ANN001
+    """One warning line for a sync reading slower than settings.slow_read_seconds: the call, the type
+    asked for (`asked`: a kind name or a list of them, as checked against the catalogue), what it was
+    read as and how, its pages and its timings. Never any text, value, file name or external_ref."""
+    limit = get_settings().slow_read_seconds
+    timings = result.get("timings") or {}
+    if limit <= 0 or timings.get("total_ms", 0) <= limit * 1000:
+        return
+    part = result.get("extract") if "extract" in result or "identify" in result else result
+    part = part if isinstance(part, dict) else {}
+    documents = result.get("documents")
+    def kind(value):  # noqa: ANN001, ANN202 - a name from the catalogue, never anything a page printed
+        return value if value is None or value in extract.TYPES or value in NOT_A_KIND else "?"
+
+    def how(value):  # noqa: ANN001, ANN202
+        return value if value is None or value in ("labels", "model", "table", "table_model") else "?"
+    if documents is not None:  # a file of several documents: each one's kind and way of reading
+        read_as = [kind(d.get("document_type")) for d in documents]
+        read_by = [how(d.get("read_by")) for d in documents]
+        calls = sum(int(d.get("model_calls") or 0) for d in documents)
+    else:
+        read_as = kind(part.get("read_as", part.get("document_type")))
+        read_by, calls = how(part.get("read_by")), part.get("model_calls")
+    pages = result.get("pages_read", len(result.get("pages") or []))
+    asked = ",".join(kind(a) for a in asked) if isinstance(asked, (list, tuple)) else kind(asked)
+    timed = {k: int(timings[k]) for k in ("picture_ms", "fields_ms", "model_ms", "total_ms") if k in timings}
+    log.warning("slow read: route=%s type=%s read_as=%s read_by=%s model_calls=%s pages=%s timings=%s",
+                route, asked, read_as, read_by, calls, pages, timed)
 
 
 # values of `document_type` that are no kind of document: the `type` values that say how to read one, and
