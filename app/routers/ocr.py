@@ -3,9 +3,11 @@ from __future__ import annotations
 from typing import Optional
 
 import base64
+import json
 import re
 import binascii
 import secrets
+import time
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -89,9 +91,25 @@ def _truthy(v) -> bool:  # noqa: ANN001
     return v is True or str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
-async def read_input(request: Request) -> tuple[bytes, dict, Optional[str]]:
-    """The uploaded file, the reading options and external_ref, from a
-    multipart form or a JSON body with the file in base64."""
+# the options read as text. A JSON body may send one as a number; a list, an object or true is refused, where a
+# hint (document_type, side) or a field this service does not know is passed over whatever it holds
+_TEXT = ("pages", "detail", "engine", "task", "type")
+# the other options that take one value (a switch, or your own id): a list or an object in its place is refused,
+# not turned into text and kept, or read as false
+_ONE = ("external_ref", "pdf_password", "force_ocr", "include_text", "codes", "split", "marks")
+# the options that name several things, which a form may send as the same field more than once
+_LISTS = ("expect", "want")
+_NAMES_TEXT = 2000  # characters in one value of such an option: far more than every kind's name together
+_NAMES = 200        # names in one such option, before any is looked up
+
+
+async def read_fields(request: Request, not_here=()) -> tuple[bytes, dict]:  # noqa: ANN001
+    """(the uploaded file ready to be read, every other option as it was sent), from a multipart form
+    or a JSON body with the file in base64. An option that is read as text may be a number in JSON,
+    and is then the text it would be in a form; a list, an object or true in its place is refused.
+    A protected PDF is opened here with its password, so neither the file as it was sent nor the
+    password is among the options or goes any further. An option named in `not_here` is not
+    checked for one value here: the call refuses it itself, with what to send instead."""
     limit = get_settings().max_upload_bytes
     too_large = ApiError(413, "too_large", f"the file is larger than {get_settings().max_upload_mb} MB")
     ctype = request.headers.get("content-type", "").lower()
@@ -100,6 +118,7 @@ async def read_input(request: Request) -> tuple[bytes, dict, Optional[str]]:
     allowed = limit * 4 // 3 + 65536 if is_json else limit + 65536  # base64 is a third larger
     if declared.isdigit() and int(declared) > allowed:
         raise too_large
+    fields: dict = {}
     if is_json:
         raw = bytearray()
         async for chunk in request.stream():
@@ -107,28 +126,66 @@ async def read_input(request: Request) -> tuple[bytes, dict, Optional[str]]:
             if len(raw) > allowed:
                 raise too_large
         try:
-            import json
             fields = json.loads(bytes(raw))
             data = base64.b64decode(fields["file"], validate=True)
-        except (ValueError, KeyError, TypeError, binascii.Error) as exc:
+            fields = dict(fields.items())
+        except (ValueError, KeyError, TypeError, AttributeError, binascii.Error, RecursionError) as exc:
+            # not JSON, not an object, no file in it, or lists nested deeper than anything this call takes
             raise ApiError(422, "bad_request", 'send JSON like {"file": "<base64>"}') from exc
+        del raw
+        for name in _TEXT:
+            value = fields.get(name)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                fields[name] = repr(value)
+            elif value is not None and not isinstance(value, str):
+                raise ApiError(422, "bad_request", f"'{name}' takes text or a number")
+        for name in _ONE:
+            if name in not_here:
+                continue
+            if isinstance(fields.get(name), (list, dict)):
+                raise ApiError(422, "bad_request", f"'{name}' takes one value, not a list or an object")
     elif ctype.startswith("multipart/form-data"):
         try:
-            fields = await request.form(max_files=1, max_fields=20)
+            form = await request.form(max_files=1, max_fields=20)
         except RequestTooLarge:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise ApiError(422, "bad_request", "the form could not be read") from exc
-        upload = fields.get("file")
-        if upload is None or isinstance(upload, str):
-            raise ApiError(422, "bad_request", "send the document in a form field named 'file'")
-        data = await upload.read(limit + 1)
+            raise ApiError(422, "bad_request", "the form could not be read: send one file, in a field named 'file', "
+                                               "and at most 20 other fields") from exc
+        try:
+            upload = form.get("file")
+            if upload is None or isinstance(upload, str):
+                raise ApiError(422, "bad_request", "send the document in a form field named 'file'")
+            data = await upload.read(limit + 1)
+            for name in form.keys():
+                texts = [value for value in form.getlist(name) if isinstance(value, str)]
+                if texts:  # a field sent more than once: every value of an option that names several, else the last
+                    fields[name] = texts if name in _LISTS and len(texts) > 1 else texts[-1]
+        finally:
+            await form.close()  # the upload's own copy of the file is let go of here, not when the request ends
     else:
         raise ApiError(415, "bad_request", "send multipart/form-data with a 'file' field, or JSON with base64 'file'")
+    fields.pop("file", None)
+    password = fields.pop("pdf_password", None)
     if len(data) > limit:
         raise too_large
     if not data:
         raise ApiError(422, "bad_request", "the file is empty")
+    if password:  # used here once to open the file; it is not kept with the job or written anywhere
+        from ..documents import unlock
+        data = await run_in_threadpool(unlock, data, str(password)[:200])
+    return data, fields
+
+
+def _ref(fields: dict) -> Optional[str]:
+    ref = fields.get("external_ref")
+    return str(ref)[:200] if ref else None
+
+
+async def read_input(request: Request) -> tuple[bytes, dict, Optional[str]]:
+    """The uploaded file, the reading options and external_ref, from a
+    multipart form or a JSON body with the file in base64."""
+    data, fields = await read_fields(request)
     options = service.clean_options(fields.get("pages"), fields.get("detail"), _truthy(fields.get("force_ocr", False)),
                                     fields.get("type"), _truthy(fields.get("include_text", False)),
                                     fields.get("fields"), _truthy(fields.get("codes", False)),
@@ -137,12 +194,32 @@ async def read_input(request: Request) -> tuple[bytes, dict, Optional[str]]:
     hint = hints.clean(fields.get("document_type"), fields.get("document_name"), fields.get("side"))
     if hint:  # what the sender knows the document to be: never refused, used where it saves work
         options["hint"] = hint
-    password = fields.get("pdf_password")
-    if password:  # used here once to open the file; it is not kept with the job or written anywhere
-        from ..documents import unlock
-        data = await run_in_threadpool(unlock, data, str(password)[:200])
-    ref = fields.get("external_ref")
-    return data, options, (str(ref)[:200] if ref else None)
+    return data, options, _ref(fields)
+
+
+def _several(fields: dict, name: str) -> tuple:
+    """(the names an option that takes several was sent with, whether it was sent at all). They may
+    come as one text with commas between them, as a JSON list, or as the same form field sent more
+    than once. What is sent is bounded before any name is looked up."""
+    sent = fields.get(name)
+    bad = ApiError(422, "bad_" + name, f"{name} takes names separated by commas, or a JSON list of names")
+    if sent is None:  # a form without the field, a JSON body without the key or with null
+        return [], False
+    values: list = []
+    for one in sent if isinstance(sent, list) else [sent]:
+        if not isinstance(one, str) or len(one) > _NAMES_TEXT:
+            raise bad
+        if one.lstrip().startswith("["):  # a JSON list sent in a form field
+            try:
+                one = json.loads(one)
+            except (ValueError, RecursionError) as exc:
+                raise bad from exc
+            if not isinstance(one, list) or not all(isinstance(v, str) for v in one):
+                raise bad
+        values += one if isinstance(one, list) else one.split(",")
+        if len(values) > _NAMES:
+            raise bad
+    return [v.strip().lower() for v in values if v.strip()], True
 
 
 @router.post("/ocr", openapi_extra=_FILE_BODY, summary="Read a file now")
@@ -216,7 +293,8 @@ async def searchable_pdf(request: Request, client: ApiClient = Depends(require_c
 
 @router.get("/types", summary="The kinds of document /v1/extract understands")
 def types(client: ApiClient = Depends(require_client)):
-    """Each kind with its fields, the name of its list of lines, and its checks."""
+    """Each kind with its fields, the name of its list of lines, its checks, and the versions or
+    layouts of it that an answer tells apart as `document_layout` (`layouts`: empty for most kinds)."""
     return {"types": extract.catalogue()}
 
 
@@ -290,6 +368,123 @@ async def extract_now(request: Request, client: ApiClient = Depends(require_clie
         layout = re.search(r"profile=\"?([a-z0-9-]+)", accept)
         text = bank_csv(result, layout.group(1)) if layout else rows_csv(result)
         return Response(text, media_type="text/csv; charset=utf-8")
+    return result
+
+
+_KINDS = [t for t in extract.TYPES if t not in extract.WAYS_OF_READING]
+_EXPECT = {"type": "array", "items": {"type": "string", "enum": _KINDS},
+           "description": "The kinds of document this file should be, as GET /v1/types lists them (at most "
+                          f"{extract.MAX_EXPECTED}). Send the field once for each kind, or once with commas between them "
+                          "(`driving_licence,vocational_licence`), or a JSON list. Left out: nothing is expected, and "
+                          "`matches_expected` is null"}
+_WANT = {"type": "array", "items": {"type": "string", "enum": list(service.WANTS)},
+         "description": "What to answer with: `identify` (always given), `read` (the text, as POST /v1/ocr gives "
+                        "it), `extract` (the fields). Sent as `expect` is. Left out: `identify,extract`"}
+_SHARED = ("file", "pages", "detail", "pdf_password", "force_ocr", "engine", "marks", "codes", "external_ref")
+_ANALYSE_BODY = {
+    "requestBody": {"required": True, "content": {
+        "multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {
+            **{k: v for k, v in _FILE_BODY["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"].items()
+               if k in _SHARED}, "expect": _EXPECT, "want": _WANT}}},
+        "application/json": {"schema": {"type": "object", "required": ["file"], "properties": {
+            "file": {"type": "string", "description": "The file, base64 encoded"}, "expect": _EXPECT, "want": _WANT,
+            "pages": {"type": "string"}, "detail": {"type": "string", "enum": ["lines", "text"]},
+            "force_ocr": {"type": "boolean"}, "codes": {"type": "boolean"}, "external_ref": {"type": "string"}}}},
+    }},
+}
+# options of the other calls that this one does not take, each with what to send or call instead
+_NOT_HERE = {
+    "type": "this call takes 'expect', the kinds the document should be; to read a paper as one kind whatever it "
+            "is, use POST /v1/extract",
+    "document_type": "this call takes 'expect', with the kinds as GET /v1/types lists them",
+    "fields": "your own list of fields is read by POST /v1/extract with type=custom",
+    "split": "a file of several documents is read by POST /v1/extract with split=true",
+    "include_text": "the text is asked for with want=read",
+}
+
+
+@router.post("/analyze", include_in_schema=False)  # the same call, spelt the other way
+@router.post("/analyse", openapi_extra=_ANALYSE_BODY, summary="Say what a document is, whether it is the one expected, and read it")
+async def analyse_now(request: Request, client: ApiClient = Depends(require_client), db: Session = Depends(get_db)):
+    """One reading of a file answers three questions: what the document is, whether it is what you
+    asked your user for, and what it says. Nothing is stored but one line in the record of documents
+    read (its kind as found, its pages, your `external_ref`).
+
+    **`identify`** is always in the answer, and is worked out from the pages alone before any field is
+    read: the same whatever else you ask for, with the model running or not.
+    `type` and `label` name the document (null: no name), `layout` and `layout_label` its version where
+    the page shows one, and `named_by` says how the name is known, strongest first: `form` (the page is
+    that form by the kind's own test: its heading standing as a heading over what the form prints),
+    `heading` (the title the page carries as a title), `words` (no page says what it is in a title: the
+    text uses that kind's words, or the page is known by what it prints, such as its own number;
+    nothing else was checked). `page` is the page that named it. Without a name, `reason` is `no_text`
+    (nothing could be read: ask for a better picture) or `not_recognised`. `also` lists what else the
+    first three pages are, for a file that holds more than one paper.
+
+    **`expect`** says which kinds the document should be. `matches_expected` is then `true` (it is one
+    of them: the first of the first three pages that says so names the document, so the paper may come
+    behind a cover page), `false` (its first page says, by its form or its heading, that it is another
+    paper, and that leaves none of the expected kinds open: `type` names which), or `null` (it does not
+    say what it is, or what it says does not settle it; without `expect`, always). A name by `words`
+    can show that a document is what you expect and is never taken as proof that it is not, and words
+    never name a kind that is found by its form. What a reader can make of a page it is told to read
+    is no evidence either way: a kind whose `identified_by` in GET /v1/types is empty can never be
+    confirmed.
+
+    **`extract`** (asked for with `want`, and by default) is always an object. `status` is `done`
+    (`read_as`, `read_by`, `fields`, `checks`, `checks_passed`, `evidence`, `sources` and the rest, as
+    POST /v1/extract gives them), `skipped`, or `failed` (`error`, `message`, and `retryable`: whether
+    the same request may work later). The fields are not read from a document that says it is another
+    kind than expected (`skipped`, reason `not_expected`). With nothing expected the file is read as
+    POST /v1/extract reads one with type=auto; with one kind expected, as that kind; with several, as
+    the one it was found to be, else the only one whose reader can read it, else the one whose words it
+    uses most, else it is `skipped` with reason `cannot_tell_which` (the choice never hangs on the order
+    the kinds were sent in). A document whose `matches_expected` is `null` is thus
+    read on your word: `read_as` says as what, and only `identify` says what it is. A part that cannot
+    be had (no text, the model not running or too slow) never fails the call: the answer is in within
+    about 80 seconds, with `identify` whole and the part marked `failed`.
+
+    **`read`** (with `want=read`) holds `text` and `pages` as POST /v1/ocr gives them.
+
+    A file longer than this server reads at once is read on its first pages (`pages_read` of
+    `page_count`); send `pages` to choose others. `codes` lists the QR codes and barcodes found."""
+    data, fields = await read_fields(request, not_here=_NOT_HERE)
+    for name, instead in _NOT_HERE.items():
+        if fields.get(name) not in (None, "", False):
+            raise ApiError(422, "bad_request", f"'{name}' is not an option of this call: {instead}")
+    expected = extract.clean_expect(_several(fields, "expect")[0])
+    want = service.clean_want(*_several(fields, "want"))
+    options = service.clean_options(fields.get("pages"), fields.get("detail"), _truthy(fields.get("force_ocr", False)),
+                                    codes=_truthy(fields.get("codes", False)), reader=fields.get("engine"),
+                                    task=fields.get("task"), find_marks=_truthy(fields.get("marks", False)))
+    if options["task"] != "text":
+        raise ApiError(422, "bad_task", "this call reads a document's text: leave 'task' out")
+    ref = _ref(fields)
+    asked = {"want": want, "expect": expected, "answer_by": time.monotonic() + get_settings().analyse_seconds}
+    usage = "extract" if "extract" in want else "sync"
+    try:
+        result = await run_in_threadpool(service.analyse, data, options, asked, get_settings().sync_max_pages)
+    except ApiError:
+        service.record_usage(db, client.id, usage, False, 0, len(data), 0)
+        db.commit()
+        raise
+    part = result.get("extract") or {}
+    failed = part.get("status") == "failed"  # the fields were asked for and could not be had: counted as a failure,
+    service.record_usage(db, client.id, usage, not failed, result["pages_read"], len(data), result["duration_ms"])  # work and all
+    # the record takes what the document was found to be: never what the caller expected or what it was read as
+    service.record_document(db, client.id, "sync", {"identified_type": result["identify"]["type"], "pages": result["pages"]},
+                            external_ref=ref)
+    read = {"document_type": part["read_as"], "fields": part["fields"]} if part.get("status") == "done" else {}
+    service.apply_corrections(db, client.id, read)
+    # a file whose fields could not be had is sent again: that sending is then no duplicate of this one
+    service.note_duplicates(db, client.id, data, read, remember=not failed)
+    part.update({k: read[k] for k in ("corrected_from_memory", "duplicate") if k in read})
+    result["duplicate_file_first_seen"] = read.get("duplicate_file_first_seen")
+    try:
+        db.commit()  # before the answer leaves: the line can be asked for at once
+    except Exception as exc:  # noqa: BLE001 - keeping the count and the record never fails a reading
+        db.rollback()
+        service.log.warning("the usage count and the record line of a reading were not kept: %s", type(exc).__name__)
     return result
 
 
@@ -370,6 +565,8 @@ def job_out(job: Job, with_result: bool = True) -> dict:
     if job.status == "completed" and not job.result_purged and isinstance(job.result, dict) and "documents" not in job.result:
         # what the document was found to be, as its result says it (a file that held several names each one there)
         out.update({k: job.result.get(k) for k in ("document_type", "identified_type", "document_label") if k in job.result})
+        # a result kept from before this key existed has none: it is then not known
+        out.update({k: job.result.get(k) for k in ("document_layout", "document_layout_label")})
     if with_result:
         out["result"] = job.result if job.status == "completed" else None
     return out

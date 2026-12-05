@@ -331,13 +331,23 @@ On the Mac mini, from `~/get.ocr`:
 ## Integrating (get-ride or any app)
 
 `sdk/get_ocr.ts` is a single-file TypeScript client with no dependencies, for a server that runs
-Deno (Supabase Edge Functions), Node 18+ or Bun: `read`, `extract`, `queue`, `job`, `wait`, `types`,
-`health`, typed results and errors, and `webhookIsGenuine` for the signed webhook. Copy the file in.
+Deno (Supabase Edge Functions), Node 18+ or Bun: `read`, `extract`, `analyse`, `queue`, `job`, `wait`,
+`types`, `health`, typed results and errors, and `webhookIsGenuine` for the signed webhook. Copy the
+file in.
 The reading happens on this service, not in the app: a phone sends its photo to the app's own
 server, and that server calls this with the key.
 
-`examples/client.py` is a small Python client (read, extract, queue, wait, list the kinds, check a
-webhook's signature) to copy into a backend.
+`examples/client.py` is a small Python client (read, extract, analyse, queue, wait, list the kinds,
+check a webhook's signature) to copy into a backend.
+
+### Flutter: photograph a paper in the app
+
+`sdk/flutter/get_ocr` is a Flutter package (iOS and Android) for an app that collects papers:
+a camera screen with a frame shaped for the paper, live checks for sharpness, light, glare and a
+steady hand, and the photo taken by itself once they pass; then a client that posts it to the
+app's **own** server, which adds the key, calls `/v1/analyse` and returns the answer unchanged,
+and `verdict()` to say what to do with it. The app never holds a key. Its README has the
+Supabase Edge Function that does the forwarding.
 
 Call the API **from your backend**, never from a mobile or web app: the key must stay server-side.
 
@@ -367,8 +377,10 @@ curl -s -X POST $BASE/v1/ocr -H "X-API-Key: $KEY" -F file=@receipt.jpg
 ```
 
 `box` is the line's four corners in pixels of the page as read (`width` × `height`), clockwise
-from the top left. `source` is `ocr`, or `text_layer` for a PDF page read from its own text
-(no `lines` or `confidence` then).
+from the top left. `source` is `ocr`, or `text_layer` for a PDF page read from its own text.
+A `text_layer` page's `confidence` is null, and so is the `confidence` of each of its `lines` that
+is the PDF's own text. A line added from a picture on the page carries `"added": true` and the
+`confidence` the reading gave it. On such a page `width` × `height` and every `box` are in PDF points.
 
 Form fields besides `file`:
 
@@ -484,7 +496,7 @@ A bank statement gives `bank_name`, `account_holder`, `account_number`, `currenc
 | `bank_statement`, `card_statement`, `ewallet_statement` | Bank, credit card and e-wallet statements, read as a table. On a card statement the balance is what is owed, so spending raises it | `running_balances`, `balance_reconciles`, `printed_totals` |
 | `payslip` | Salary slip | `earnings_sum`, `deductions_sum`, `net_pay` |
 | `utility_bill` | Electricity, water, internet, phone bill | `total_due` |
-| `order` | Kitchen or counter order list | `item_quantities` |
+| `order` | Kitchen or counter order list, table order check | `item_quantities` |
 | `table` | Any table with a row of column headings, read by position without the model | `column_totals` |
 | `custom` | Anything else: you name the fields | none |
 
@@ -505,7 +517,7 @@ of a number).
 | `road_tax` | Road tax (motor vehicle licence) | `period` |
 | `motor_insurance` | Motor insurance cover note or schedule | `period`, `total_payable` |
 | `vehicle_inspection` | Vehicle inspection report | none |
-| `driver_permit` | E-hailing permit or PSV licence | `validity` |
+| `driver_permit` | E-hailing vehicle permit (EVP) | `validity` |
 | `traffic_summons` | Traffic summons or compound | `dates` |
 | `vehicle_agreement` | Vehicle rental or hire-purchase agreement | `term` |
 | `vehicle_handover` | Vehicle handover or condition checklist | none |
@@ -587,6 +599,9 @@ of a number).
 | `weighbridge_ticket` | Weighbridge ticket | `net_weight` |
 | `gate_pass` | Gate pass | none |
 | `stock_count_sheet` | Stock count sheet | `quantity_sum` |
+| `driver_card` | E-hailing or taxi driver card (Kad Pemandu) | `validity` |
+| `authorisation_letter` | Authorisation letter (vehicle owner to driver) | `validity` |
+| `certificate` | Certificate (course, medical fitness, good conduct) | `validity` |
 
 **The road tax disc (Lesen Kenderaan Motor) and the front of a MyKad are read the same way,**
 by where each value stands and what it looks like, with no model asked. Both are recognised on
@@ -662,6 +677,25 @@ out from the reading itself with no model asked. A name is given only on what a 
   from the standard reader's lines of the same picture; its `table`, `formula`, `seal` and
   `chart` readings are not named.
 
+**Which version of a document it is.** Some kinds come in more than one layout, and an app may
+need to know which it was given (the older registration card prints the seats and a financier's
+claim; today's certificate does not). Beside its name, every answer carries `document_layout` and
+`document_layout_label` (`identify.layout` and `identify.layout_label` in `/v1/analyse`), and
+`GET /v1/types` lists a kind's layouts under `layouts`:
+
+| Kind | `document_layout` | The page |
+|---|---|---|
+| `vehicle_registration` | `vehicle_ownership_certificate` | Today's certificate (Sijil Pemilikan Kenderaan, VOC), on paper or as the MyJPJ app shows it (headed "Vehicle Ownership Certificate") |
+| | `old_vehicle_registration_card` | The registration card issued before it (Perakuan Pendaftaran Kenderaan) |
+| `road_tax` | `road_tax_disc` | The disc (Lesen Kenderaan Motor), on paper or as a picture of it |
+| | `road_tax_digital` | The digital road tax as the MyJPJ app shows it (e-LKM) |
+| `vehicle_inspection` | `inspection_report` | Puspakom's report (Laporan Pemeriksaan Kenderaan) |
+| | `inspection_windscreen_slip` | Puspakom's certificate for the windscreen (Perakuan Pemeriksaan) |
+
+A layout is given only where the page itself shows which it is, and is `null` otherwise: for
+every other kind, for a page that does not say, and for a paper read as a kind on the caller's
+word. A new code may be added to a kind later: treat one you do not know as `null`.
+
 In an extraction `document_type` is, as before, the kind the fields were read as. Where the
 document's name is something else, `identified_type` gives it and `document_label` says it: when
 the type is a way of reading and no kind of document (`custom`, `table`, `table_grid`), when the
@@ -687,9 +721,38 @@ labels.** It is a form with a label at the left and the value at the right, so e
 each value, and the later one that puts two on a line (`No. Chasis/No. Enjin`, `Buatan/Nama
 Model`, `Jenis Badan/Tahun Dibuat`). A photo lying on its side is turned upright first. Besides
 the fields above it gives `origin_status`, `usage_class`, `body_type`, `weights`,
-`registration_conditions`, `certificate_serial` and `print_date`. The letter O and the digit 0
+`registration_conditions`, `certificate_serial` and `print_date`. `owner_id_type` says whose the owner's number is:
+`"person"` where the older card tags it `[MAL]` or it is a 12-digit MyKad number, `"company"` where
+the card tags it `[SKT]` or it is a company's registration number (`123456-X`, `AS0012345-H`, or
+SSM's 12 digits such as `201901000005` beside a company's name), and `null` when that is not known. The letter O and the digit 0
 look alike in the certificate's dot print: check an engine or chassis number that could hold
 either. Any other registration document goes to the model as before.
+
+**A ride operator's papers.** The kinds a driver or a vehicle's owner is asked for, under the names
+this service gives them. Two names are easy to cross: **`driver_permit` here is the vehicle's
+e-hailing permit (EVP), not the driver's card.** The driver's card (Kad Pemandu) is `driver_card`.
+
+| The paper | `expect` / `type` | Found by | Read by |
+|---|---|---|---|
+| Vehicle grant (VOC, e-VOC, the older registration card) | `vehicle_registration` | its form | position |
+| Driving licence (Lesen Memandu) | `driving_licence` | its form | position |
+| PSV or GDL licence (Lesen Vokasional) | `vocational_licence` | its form | position |
+| Road tax (the disc, or MyJPJ's e-LKM) | `road_tax` | its form | position |
+| Motor insurance schedule, cover note or e-cover | `motor_insurance` | its form | position, else the model |
+| E-hailing vehicle permit (EVP) | `driver_permit` | its form | position |
+| Driver's card (Kad Pemandu, APAD or LPKP) | `driver_card` | its name on a line, with its words | the model |
+| Puspakom report or windscreen slip | `vehicle_inspection` | its form | position |
+| SSM certificate, or a company profile | `ssm_certificate`, `company_profile` | their words | the model |
+| Letter from the vehicle's owner allowing the driver to use it | `authorisation_letter` | its words | the model |
+| Bank statement, or a bank's letter confirming an account | `bank_statement`, `bank_letter` | its heading; its words | a table and the model; the model |
+| Course certificate, medical report, good-conduct certificate | `certificate` | its name on a line, with its words | the model |
+
+A slot that takes either of two papers names both: `expect=ssm_certificate,company_profile`. A kind
+found by its form is confirmed or refused on the page's own layout; one found by its words can be
+confirmed and is never refused on them (it is refused only where the first page is another paper
+by its form or heading). Identity papers
+(MyKad, MyPR, MyKAS, a passport) go to get.ekyc, which verifies the person; `mykad` here only reads
+what the card prints.
 
 A new kind is one entry in `app/doctypes.py`: its fields, its table of lines, its checks and the
 words `auto` knows it by.
@@ -858,6 +921,15 @@ the model made it up or changed it) or `unverified` (a date or code that is rewr
 and so not looked up). It is built from the lookups and checks, not from the model's opinion of
 itself.
 
+A small whole number proves little by being on the page: a seat count of 5 the model gave is not
+backed by the 5 in an address, nor a year by every date of that year. So a whole number under 100
+that the model gave is given a place (`sources`) only where it is printed as an amount ("10.00")
+or stands alone on a line that names its field ("Seating Capacity : 5", "Tempat Duduk 5"), and a
+year only where it stands alone, outside a date. Elsewhere it is reported as `unverified`, with
+no place. A value a form's reader took from its place on the page is not affected. Two things a
+model is known to borrow are left out altogether: a financier that is the schedule's own insurer
+or policyholder, and seats on today's ownership certificate, which prints none.
+
 **Where the file came from.** `file` gives the producer, creator and dates the file itself carries,
 and `edited_with` when they name an editing program (Photoshop, an online PDF editor, …). This is a
 hint to look closer, not proof either way: a clean file can be forged and an honest one can pass
@@ -924,23 +996,131 @@ Names are lower case letters, digits and `_`, at most 40 fields. There is nothin
 `checks` is empty and `checks_passed` is `null`; `not_found_in_text` still lists values the model
 gave that are not printed.
 
-An order list (the slip a restaurant prints for the kitchen: items and quantities, no prices) gives
-`title`, `order_number`, `table`, `guests`, `date`, `time`, `staff`, `service_type` and `items` (each
-with `quantity`, `name`, `short_name`, `notes`). `auto` takes a document for an order list when it
-names a table or how it is served and prints no prices. Its one check, `item_quantities`, says
-whether every item has a quantity; there are no amounts to add up.
+An order list (the slip a restaurant prints for the kitchen, or lays on the table as an "Order
+Check": items and quantities, no prices) gives `title`, `order_number`, `table`, `guests`, `date`,
+`time`, `staff`, `service_type`, `store` and `items` (each with `quantity`, `name`, `short_name`,
+`notes`). Its check `item_quantities` says whether every item has a quantity; `tick_boxes` fails
+where some rows have a box and the box of another could not be read, and `item_names` where an item
+was read from under a pen line drawn through its whole row, or where a row of the list holds print
+that was not read, or was read only in part. There are no amounts to add up. A row the reader lost, or
+a quantity it cannot know, always gives a failing check (or the slip goes to the model): never an
+answer with every check passed.
 
-Three things on such a slip come from the paper, not from the model:
+It is read by where its lines stand, with no model asked (`read_by` is `labels`): the title, the
+labelled values after it ("Table # 13C", "No. Meja: 5", "Guest # 2", "Date :29/11/2026", "Order Time
+:19:57:32", "By : ...", "Store : ..."), and then the list, a quantity and an item on each row. A line under
+an item is what was asked of it ("<NO PRAWN FLOSS>", "NO SUGAR"), given as `notes`, or the item
+again under the kitchen's shorter name, given as `short_name`. Two labels read as one line ("Table:
+12   Pax: 4") are two; a label with nothing after it ("Table #" on a take-away) stays empty and takes
+no other label for its value. What stands above the title is mostly the seller's (a company's name,
+its numbers) and is not the order's; only a table, the guests and a labelled order number printed
+there in large type are kept. A number under the title is the order's.
+
+**Not an item:** a line that is a date, a time or both, the month in words or in figures ("29 Nov
+2026 19:57" gives `date` and `time`); the guests after their number ("4 PAX"); a count of the items
+("No. of items: 2", "2 Items", "Total Qty: 6"); the till's last words ("END", "Total", "Thank
+you", "Printed ..."); a line of figures alone (a time the reader misread as "72756"); a line whose
+words are all words of the item above it (its short name, also when its dot was not read: "51
+STEAMED RICE"); a row of decoration; a pen stroke the reader read as a sign ("ー") where a quantity
+stands. A word of how the order is served ("TAKE AWAY", "BUNGKUS", "TAPAU") inside the list belongs
+to the dish or to its remark; above the list, or set off on both sides as a line of its own ("**
+Take Away **"), it is the order's `service_type`.
+
+**When the slip goes to the model instead.** The reader answers only for a slip it follows line by
+line; anything else is given up whole and read by the model, as a slip with no title or no list is.
+That is: a file of more than one page (a bill with its slip, a slip that runs on: the file is not
+named an order either); a paper with prices, or with a word only a bill prints (an amount with two
+decimals, "RM 85", subtotal, deposit, balance, cash, SST, service charge, rounding); a list headed
+with numbered rows, a column of prices or the quantity further along ("No  Item  Qty", "Item
+Qty"), or whose rows end in a number; rows numbered 1, 2, 3 with a number after each name; a heading
+inside the list ("--- DRINKS ---"); a line under an item that is no remark (a row of several pieces,
+a row with its own square, a line standing where no remark stands, a line with a digit or a colon
+and no mark of a remark: an item whose quantity was not read); above the first item, a line standing
+where the names begin or a lone quantity standing where the quantities do (an item whose quantity was
+not read, or a quantity whose name was not); remarks printed both marked and plain on one slip; an
+item after the list has ended, or a sentence; a count of the items that
+agrees with neither the number of items nor their quantities. `auto` takes a paper for an order list
+when its title says so, or when it names a table or how it is served and prints no prices; a
+paper titled "Order List", "Order Check", "Order Slip" or "Kitchen Order" that prints prices is not
+named an order (it is the bill).
+
+Four things on such a slip come from the picture itself. The quantity standing alone and the pen
+stroke through a quantity are looked for inside the reader, on every picture of every paper,
+wherever a column of quantities shows (two digits under each other, or under the quantity another
+line was read with): they are in the lines and the plain text of `/v1/ocr` too, and change the text
+of any paper with such a column (a quotation's "1 Air cond service" with a stroke through its 1 is
+given without the 1). A row crossed off whole is read again only on a page that `/v1/extract` or
+`/v1/analyse` (with `type=order` or `auto`) has recognised as an order slip it reads by position;
+never in `/v1/ocr`, and never on an invoice, a receipt, a delivery order, a menu or any other paper,
+whose text and fields stay as the reader gave them. The squares and `[ ]` are looked for only when the
+page may be an order slip (`type=order`, or `auto` and the words say so) and a line starts with a digit
+or is struck:
 
 - **A quantity standing alone** in front of an item ("1   Siu Mai King") is often missed by the
-  line finder. The place in front of each line is read on its own and the quantity put back; it
-  is in the plain text of `/v1/ocr` too.
+  line finder. The place in front of each line is read on its own and the quantity put back.
 - **A pen stroke through a quantity** (the kitchen crossing an item off): the line gets
-  `"struck": true` and the item `"struck": true`. The digit under the stroke is told by
-  comparing it with the digits printed cleanly on the same slip.
-- **The `[ ]` printed at the end of a row:** each item gets `"ticked"` true or false (null when
-  the slip prints no such box). With `marks=true` they are also listed under `checkboxes` with
-  `"kind": "brackets"`.
+  `"struck": true` and the item `"struck": true`. The digit under the stroke, whether the reader
+  gave one through it or not, is told only by the digits printed clean on the same slip, compared
+  with the stroke left out: at least two different digits must stand clean, the digit the reader
+  gave (if any) must be one of them, one must fit clearly best, and then either the reader's own
+  digit through the stroke (the one it gave, or the place read again with the pen painted out) must
+  be that digit, or the fit must be so close that no other digit reaches it. A crossed 1 reads as a 2
+  as readily as itself, and a crossed digit fits the nearest clean one well: a crossed 2 on a slip
+  whose clean digits are 1 and 3 fits the 1 at 0.95 of a perfect fit. Where the slip does not tell
+  it, the line also gets `"quantity_unsure": true` (its text keeps what the reader gave, if
+  anything), the item keeps its place, struck, with `quantity` null, and `item_quantities` fails. So
+  a crossed digit on a slip whose clean quantities are all 1 (or all 2) has no quantity, and neither
+  has a crossed digit printed clean nowhere else on the slip (a crossed 2 among clean 1s and 3s, a
+  crossed 4 among clean 1s and 2s). On a page recognised as an order slip only, a quantity the
+  reader read run into the name ("2Stir-Fried Vege Sawi") is split off where it stands at the
+  quantity column and is one digit; anywhere else the slip goes to the model. On any other paper
+  ("3M Scotch Tape", "3Ply Tissue", "2x Teh Tarik") the text stays as the reader gave it. Where the
+  reader gives a row in two pieces ("Stir-Fried Vege", "Sawi"), the quantity of the column goes to
+  the first piece only.
+- **A pen line through a whole row**, quantity and name: the reader reads nothing of such a row, or
+  only a scrap of it ("awi" of "Stir-Fried Vege Sawi"). On a page recognised as an order slip,
+  where the rows of the quantity column leave room with nothing read in it, and a long line of a pen
+  of another colour than the print runs there over print, the pen is painted out and the row right
+  of the quantity column read again (its lines get `"under_pen": true`); the quantity under the pen
+  is told as any crossed one is. The item is given, struck, and a second check, `item_names`, fails:
+  what lay under the pen is guessed, and whole words of the name may be lost or put in another
+  order (NASI LEMAK AYAM came out as "NL AYAM"). Whatever the pen's colour (a navy ballpoint, or the
+  print's own colour, which cannot be painted out), the first and the last row too: where the pitch
+  of the quantity column shows a row's room holding print and nothing was read there, or a row holds
+  a word or more of print beyond what was read, or a long straight line runs across the letters of a
+  row that was read (a pen of the print's own colour through its middle, or a pen of any other colour
+  anywhere on its letters: the reader reads such a row whole and may misread it, "Teh C" as "Tehre"),
+  `item_names` fails ("row(s) of the list hold print that was not read, or a long line drawn through
+  their letters"), whether or not the item could be read again; or the slip goes to the model where a
+  name stands with no quantity. Above the first quantity and below the last this is looked for as far
+  as the nearest line read there that holds a word (a scrap such as "J" the reader made of the pen is
+  none), a few rows' room at most, and a scrap covers only its own box: two rows crossed off together
+  at the top are not lost. A lost or crossed row never comes with every check passed.
+- **The `[ ]` or the small square printed at the end of a row (or at its start):** each item gets
+  `"ticked"` true or false (null when the slip prints no such box). A square is found by its outline,
+  or by its inside where a pen ran over the outline; a stroke that cuts the inside counts however
+  thin, and a tick that runs out over the edge or only touches the outline counts on a sharp
+  picture. On a soft photo a tick that only touches the outline counts in a pen of another colour
+  than the print, but not in a black one: a black touching tick on a photo as soft as a blur of 1.2
+  or 1.5 pixels is not seen (`ticked` is false). The dark side of
+  a shadow's edge and a fold through a square are no ink of a pen. Once squares show where the
+  column stands, the same place at the end of every other row is looked at too, so a slip with
+  every square ticked is read; one square on a slip with one item is read. A square or a tick the
+  reader read as a sign ("□", "[√]", an X) is left out of the item's name. With `marks=true` the
+  typed ones are also listed under `checkboxes` with `"kind": "brackets"`.
+
+**How marks are joined to items.** By place, never by words: each square and each stroke is
+joined to the line it stands beside, and each item to the lines of its own row, so the same dish on
+two rows, or a name that begins with a number ("100 PLUS", "7 UP"), gets its own. The lines are put
+in rows along the page's own slope, as the reader's boxes show it, so a photo read as it lies, a few
+degrees off level, keeps the heading, the first item and its square on their rows. A square is
+joined to the line by where that line meets the column of squares, not by the middle of its box
+(on every picture; on a levelled one the two are the same). A tick in a pen of another colour that
+touches the outline from outside and runs on from it counts on a soft photo too, where it and the
+outline no longer make one piece of ink; the colour is what tells it, so a black one there does not
+count. Where the model read the slip it names no places: each
+item's line is then looked up by its name, top to bottom, each line used once, and an item whose
+line has `"quantity_unsure"` is given no quantity there too.
 
 **Statements are read as a table, not by the model.** The transactions are taken from where the words
 sit on the page: a row starts with a date, its amounts are placed in the deposit, withdrawal or
@@ -962,8 +1142,8 @@ you how far to trust it:
 | `checks_passed` | `true` only when every check that could run passed. Treat `false` or `null` as "a person should look" |
 | `not_found_in_text` | Values the model gave that are not printed in the text, so it invented or altered them. Dates are not looked up, because they are rewritten to `YYYY-MM-DD` |
 | `sources` | For each top-level value, the page and the box of the line it was found on |
-| `model_calls` | 1 per invoice, plus 1 re-reading when a check fails (kept only if fewer checks fail). 1 for a statement read as a table; one per page plus re-readings when the model read it |
-| `read_by` | `table` or `model`, see above |
+| `model_calls` | 1 per invoice, plus 1 re-reading when a check fails (kept only if fewer checks fail; a re-reading that fails or has no time left leaves the first answer, with its failed check, as the answer). 1 for a statement read as a table; one per page plus re-readings when the model read it |
+| `read_by` | `table` (a statement or a table, by position), `labels` (a form read by where its values stand: no model was asked) or `model` |
 | `balance_columns_swapped` | Statement lines where debit and credit were exchanged because only that fits the printed balance |
 | `truncated` | `true` when the text was longer than the model can take and the end was left out |
 
@@ -972,6 +1152,155 @@ Without it `/v1/extract` answers 503 `extraction_unavailable` for what the model
 reading keeps working, and so do a table and the forms read by position (an identity card, a
 licence, a road tax disc, a vehicle certificate, a permit, an inspection report, a motor insurance
 schedule), which ask no model.
+
+### One call: what a document is, whether it is the one asked for, and what it says
+
+For a slot in an app that takes one kind of paper ("your vehicle's grant"), `POST /v1/analyse`
+reads the file once and answers three questions: what the document is, whether it is what you
+asked your user for, and what it says. It replaces a reading, a look at its `document_type` and a
+second call for the fields.
+
+```bash
+curl -s -X POST $BASE/v1/analyse -H "X-API-Key: $KEY" -F file=@grant.jpg -F expect=vehicle_registration
+```
+
+```json
+{
+  "want": ["identify", "extract"],
+  "identify": {
+    "type": "vehicle_registration", "label": "Vehicle registration card (VOC, geran)",
+    "layout": "vehicle_ownership_certificate",
+    "layout_label": "Vehicle ownership certificate (Sijil Pemilikan Kenderaan, VOC), on paper or as the MyJPJ app shows it",
+    "named_by": "form", "page": 1, "reason": null,
+    "expected": ["vehicle_registration"], "matches_expected": true, "also": []
+  },
+  "extract": {
+    "status": "done", "read_as": "vehicle_registration", "read_by": "labels", "model_calls": 0,
+    "fields": {"plate_number": "WXY1234", "chassis_number": "PM2B301S009912345", "owner_name": "AHMAD BIN ALI"},
+    "checks": [{"name": "chassis_number", "passed": true, "detail": "'PM2B301S009912345' looks like 8 to 17 letters and digits"}],
+    "checks_passed": true, "not_found_in_text": [], "evidence": {"plate_number": "high"}, "sources": {}
+  },
+  "engine": "pp-ocr", "kind": "image", "page_count": 1, "pages_read": 1,
+  "pages": [{"page": 1, "width": 1100, "height": 1400, "source": "ocr", "confidence": 0.9902}],
+  "codes": [], "einvoice": null, "duration_ms": 3736, "duplicate_file_first_seen": null
+}
+```
+
+(The paper is made up, and `fields`, `evidence` and `sources` are shortened.) `POST /v1/analyze` is
+the same call. It takes a form or JSON with the file in base64, as the other calls do. In JSON a
+number is taken as the text it would be in a form (`"pages": 2`); an option sent as an object, or
+a list where one value is meant, is refused (422 `bad_request`). A hint (`document_name`, `side`)
+is the exception: one this service cannot use is ignored, never refused.
+
+| Field | Meaning |
+|---|---|
+| `expect` | The kinds the document should be, as `GET /v1/types` names them, at most 10: `expect=driving_licence,vocational_licence`, the field once for each kind, or a JSON list. Left out: nothing is expected |
+| `want` | What to answer with: `identify` (always given), `extract` (the fields) and `read` (the text and lines, as `/v1/ocr` gives them). Sent as `expect` is. Left out: `identify,extract` |
+| `pages`, `force_ocr`, `engine`, `marks`, `pdf_password`, `external_ref` | As on `/v1/ocr` |
+| `detail`, `codes` | Shape the `read` part: `detail=text` leaves its lines out, `codes=true` lists each page's codes with the page |
+
+`type`, `document_type`, `fields`, `split` and `include_text` belong to the other calls and are
+refused here (422 `bad_request`) with what to send instead.
+
+**What an app does with the answer.** Look at `identify.matches_expected` first:
+
+| `matches_expected` | It means | What to do |
+|---|---|---|
+| `true` | One of the first three pages is one of the kinds expected, by its form or its heading; or the text uses that kind's words | Take `extract.fields` |
+| `false` | The first page says, by its form or its heading, that it is another paper, and that leaves none of the expected kinds open: `identify.type` and `identify.label` name it | Tell the user which paper this is and ask for the right one. Its fields were not read (`extract.status` is `skipped`, reason `not_expected`) and no model was asked, so the answer is quick |
+| `null` | The document does not say what it is, what it says does not settle it, or nothing was expected | Not confirmed, which is not the same as wrong. With `identify.reason` `no_text` nothing could be read: ask for a better picture. Otherwise the fields were still read as the kind you expected (`extract.read_as`): have a person look, or ask again |
+
+`false` is kept for what a page says of itself in so many words. A form's own layout always
+settles it. A heading settles it unless the expected kind can carry that heading: a shop's till
+receipt is headed "TAX INVOICE" as often as not, the receipt for a road tax is the paper JPJ gives
+for one, a card's statement is headed as a bank's is, and a page that uses two of the expected
+kind's own words under another heading is left open. All of those answer `null`. Only the first
+page that has text can say a document is something else: a copy of an identity card behind a
+certificate does not make the file a wrong upload.
+
+**How a document is named.** `identify` is worked out from the pages alone, before any field is
+read and without the model: it is the same whatever else you ask for, and the same with the model
+running or not. `named_by` says how the name is known, strongest first:
+
+- `form`: the page is that form by the kind's own test, its heading standing as a heading over
+  what the form prints (the forms read by position: a MyKad, the licences, the road tax, the
+  vehicle certificate, the permit, the inspection papers, a motor insurance schedule). This says
+  that the page shows that form's layout. It does not say that the paper is genuine;
+- `heading`: the title the page carries as a title (an invoice, a receipt, a payslip, a bank
+  statement ...);
+- `words`: no page says what it is in a title, and the text uses that kind's words (three of them
+  at least), or the page is known by what it prints: a sales paper by its own number ("Invoice
+  No: INV-17"), a bank's statement by its marks (a statement period, an opening and a closing
+  balance). Nothing else was checked. A name by words can show that a document is what you
+  expect, and is never taken as proof that it is not: a paper that uses another kind's words
+  answers `null`.
+
+Words never name a kind that is found by its form. That holds for a file that carries its text
+without places too (a Word file, a typed PDF): a licence typed out is not confirmed as the card
+(`null`), and is read all the same on your word. A few kinds whose other words are those of
+their subject are named only where their own name stands as a line of the page: `driver_card`
+("Kad Pemandu") and `certificate` ("Sijil Kehadiran", "Certificate of Attendance", "Laporan
+Pemeriksaan Kesihatan", "Sijil Kelakuan Baik" and the like). A notice to e-hailing drivers, a
+sick note and a letter about a course use their words and are neither.
+
+The first of the first three pages that names an expected kind names the file, so the paper may
+come behind a cover page (`page` says which page it was, and `also` lists what the other pages
+are), and the fields are read from that page. `layout` and `layout_label` say which version of
+the kind it is, where the page shows one. What a reader makes of a page it was told to read is
+never evidence of what the page is.
+
+`GET /v1/types` gives for every kind `identified_by`: the ways it can be found. It is `["form"]`
+for the nine kinds read by position, `["heading", "words"]` for the sales papers and
+`bank_statement`, `["heading"]` for `payslip`, `["form", "heading"]` for `order` (an order slip by
+its form, an order list by its heading), `["words"]` for the rest of the
+catalogue, and empty for five. **A kind whose `identified_by` is empty can never be confirmed:**
+`matches_expected` is `null` or `false` for it, never `true`. That is `card_statement`,
+`ewallet_statement`, `supplier_statement`, `contract` and `business_card` today.
+
+**The fields.** `extract` is always an object when the fields were asked for, and its `status` says
+what became of them:
+
+| `status` | Holds | When |
+|---|---|---|
+| `done` | `read_as`, `read_by`, `fields`, `checks`, `checks_passed`, `not_found_in_text`, `evidence`, `sources`, `model_calls` and the rest, as `/v1/extract` gives them | The fields were read. `read_as` is the kind they were read as; only `identify` says what the document is |
+| `skipped` | `reason`: `not_expected` or `cannot_tell_which` | The document says it is another kind than expected; or several kinds were expected and nothing shows which this is |
+| `failed` | `error`, `message`, `retryable` | Nothing to read (`no_text`), or the model was down, busy or too slow. `retryable` true: the same request may work later |
+
+With nothing expected the file is read as `/v1/extract` reads one with `type=auto`. With one kind
+expected it is read as that kind. With several it is read as the one it was found to be; else as
+the only one of them whose reader can read it; else as the one whose words it uses most (three at
+least, and more than any other's); else it is `skipped` with `cannot_tell_which`. The choice never
+hangs on the order the kinds were sent in. A part that cannot
+be had never fails the call: the answer comes within about 80 seconds (`OCR_ANALYSE_SECONDS`) with
+`identify` whole and the part marked `failed`. A form read by position needs no model and is
+answered in the time of its reading.
+
+**`expect`, `type` and `document_type` are three different things.**
+
+| Option | Call | What it does |
+|---|---|---|
+| `expect` | `/v1/analyse` | Says what the document should be. The service checks it and refuses to read another paper as that kind |
+| `type` | `/v1/extract`, `/v1/jobs` | Says how to read the file, whatever it is. Nothing is checked: a paper sent with `type=road_tax` is read as a road tax. Use it to read a paper on your own word |
+| `document_type` | `/v1/ocr` | A hint from get.ekyc that makes a card's reading faster. It asks for no fields and changes no answer |
+
+A file longer than this server reads at once (`OCR_SYNC_MAX_PAGES`) is read on its first pages:
+`pages_read` of `page_count`. Send `pages` to choose others. Nothing is stored but one line in the
+record of documents read, under what the document was found to be (never what was expected or
+what it was read as). A call whose fields were asked for and could not be had counts as a failed
+request in the usage figures.
+
+From Deno or Node with `sdk/get_ocr.ts`:
+
+```ts
+const a = await ocr.analyse(photo, { expect: ["vehicle_registration"], externalRef: "driver-17/grant" });
+if (a.identify.matches_expected === false) {
+  // "This looks like a " + a.identify.label + ". Please upload your vehicle's grant."
+} else if (a.extract?.status === "done") {
+  // a.extract.fields; with matches_expected null it is not confirmed: have a person look
+} else if (a.extract?.status === "failed" && a.extract.retryable) {
+  // the model was busy: keep the picture and call again later
+}
+```
 
 ### Queue a long PDF
 
@@ -1023,6 +1352,7 @@ Every error is `{"error": "<code>", "message": "<text>"}`.
 | 422 | `bad_file`, `pdf_protected` | Damaged or password-protected PDF |
 | 422 | `too_many_pages` | More pages than the limit; use `pages` or `/v1/jobs` |
 | 422 | `bad_pages`, `bad_detail`, `bad_request` | A field is wrong |
+| 422 | `bad_expect`, `bad_want` | `/v1/analyse`: `expect` names something that is no kind in `GET /v1/types` (or more than 10 kinds), or `want` holds something other than `identify`, `read`, `extract` |
 | 429 | `queue_full` | Too many jobs waiting |
 | 422 | `bad_type`, `no_text` | Unknown `type`, or a document with no readable text to extract from |
 | 502, 504 | `extraction_failed`, `extraction_timeout` | The model gave no usable answer, or took too long |
@@ -1037,7 +1367,9 @@ the NAS: treat a failed call as "no text yet", not as a blocker.
 
 ## Security and privacy
 
-- `POST /v1/ocr` and `POST /v1/extract` keep neither the file nor its text: both exist only in memory during the request.
+- `POST /v1/ocr`, `POST /v1/extract` and `POST /v1/analyse` keep neither the file nor its text: both exist only in
+  memory during the request, whatever the file's size and whether it came in a form or in JSON. A PDF's password
+  is used once to open the file and is passed on to nothing.
 - The record of documents read holds, per document, the time, the client, how it was read, the pages, the kind and
   your `external_ref` if you sent one. No file name, no text. It is not encrypted. A line stays until it is removed
   (`DELETE /v1/documents/{id}`, or with its job), or for `OCR_RECORD_DAYS` days when that is set.
@@ -1145,16 +1477,45 @@ the NAS: treat a failed call as "no text yet", not as a blocker.
   on by default; evenly lit pictures and scans are left as they are). This and the detection
   setting for small lone characters were tuned on a single photo of an order list, where they
   recovered a quantity that was missed in the shadow. Other photos are untested.
-- **Order lists** are read by the model and have only been run against a stand-in, not the real model.
-  The quantities, pen strokes and `[ ]` were built on one real photo of a slip (4 missing
-  quantities put back, 2 strokes and 5 empty brackets found) and a made-up one. On 52 other
-  documents (50 scanned forms, a card statement, a receipt; 2,794 lines) no line changed. Limits:
-  a pen of the print's own colour is seen only as a long straight slanted stroke (tried on a
-  made-up slip only); a
-  struck digit is only told when the same digit stands clean elsewhere on the slip, otherwise
-  the item is left without a quantity and fails `item_quantities`; a quantity column needs two
-  digits under each other to be believed; what a stroke or a tick means is for your app to say.
-  A missing space inside a name ("VegeHong") is the reader's and is not corrected.
+- **Order lists** are read by position on the two builds seen so far (a kitchen's "Order List" and a table's
+  "Order Check", one real photo of each); a slip of another build goes to the model, which has only been run
+  against a stand-in, not the real model. Everything after the first version (what is no item, when a slip
+  is given up, labels above the title, squares found by their inside, the join by place, rows along the
+  slope, how a crossed digit is told, a row crossed off whole read again, a tick touching its square on a
+  soft photo) was tried on made-up pictures only: drawn slips of both builds through the service, and
+  lines built by hand, upright, turned by 2, 4, 6 and 8 degrees either way, at half size, blurred, as
+  JPEG, with a shadow and a fold. The real photo of each build was not looked at again. The one real order
+  check has every square empty, so a real tick has not been read. The quantities, pen strokes and `[ ]`
+  were built on one real photo of a slip (4 missing quantities put back, 2 strokes and 5 empty brackets
+  found) and a made-up one. On 52 other documents (50 scanned forms, a card statement, a receipt; 2,794
+  lines) no line changed with the first version; the later steps were not run on them. Limits: a tick
+  drawn wholly beside its square, not touching it, is not seen (`ticked` is false): a mark beside a square
+  may be the row's or a neighbour's, or no tick at all, and is left to your app or a person; the reader
+  may read such a mark as a letter and add it to the item's name ("NASI LEMAK AYAM KARI L"). A pen of the
+  print's own colour is seen as a stroke only where it is a long straight slanted one; a level line of
+  it across a row's letters is not taken for a stroke (the item is not struck) but fails `item_names`
+  (tried on made-up slips only). A
+  crossed digit is told only among the digits printed clean on the same slip, only where two
+  different ones stand clean, and only where the reader's own digit through the stroke agrees or the
+  fit is one no other digit reaches; otherwise the item has no quantity and fails `item_quantities` (a
+  crossed 2 among clean 1s, a crossed 1 among clean 2s, a crossed digit on a slip of 1s, a crossed 2
+  among clean 1s and 3s). On a real photo a crossed digit fits its own clean print less closely than
+  on a drawn slip, so more crossed quantities will come back null than here; where the reader's digit
+  through the stroke agrees with the nearest clean one and both are wrong, the wrong digit is still
+  given. A quantity column needs two digits under each
+  other to be believed: without one, no quantity is put back and no stroke is seen, and a name whose
+  quantity was not read gives the slip to the model (most rows crossed, a crossed quantity the reader
+  made nothing of). A row crossed off whole is read again only on an order slip read by position, and
+  only under a pen of another colour than the print; its name may lose or reorder whole words
+  (`item_names` fails). Under a pen of the print's own colour, or a dark navy one, it is not read
+  again: the row is told as print that was not read and `item_names` fails, or the slip goes to the
+  model. That a row holds unread print is told by the upright strokes of its letters between the rows
+  of the quantity column, above the first and below the last as far as the nearest worded line: a row
+  whose print is faint, or a row of figures or signs the reader did not read (a row of stars), can fail
+  the check too, and so can a row read right with a pen line across its letters (a navy line through
+  a row the reader read whole, struck). Two crossed rows next but one to each other may leave the slip to the model. A heading in the list and a remark that holds a figure give the slip to
+  the model, which is slower; what a stroke or a tick means is for your app to say. A missing space inside
+  a name ("VegeHong") is the reader's and is not corrected.
 - **The review view is a viewer.** In Try it, the first three pages are shown as they were read, with
   every found value outlined. Corrections are made through the API, not in this view.
 - **What was measured on public documents** (not on yours, and none of it involves the model):

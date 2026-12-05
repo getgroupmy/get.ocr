@@ -9,9 +9,10 @@ from typing import Optional
 
 import json
 import re
+import time
 from datetime import date
 
-from . import doctypes, headings, insurance, licence, llm, mykad, permits, roadtax, statement, tables, vehicle
+from . import doctypes, headings, insurance, licence, llm, mykad, orders, permits, roadtax, statement, tables, vehicle
 from .config import get_settings
 from .errors import ApiError
 
@@ -47,7 +48,7 @@ STATEMENT_SCHEMA = _obj({
 
 ORDER_SCHEMA = _obj({
     "title": _STR, "order_number": _STR, "table": _STR, "guests": _NUM, "date": _STR, "time": _STR, "staff": _STR,
-    "service_type": _STR,
+    "service_type": _STR, "store": _STR,
     "items": {"type": "array", "items": _obj({"quantity": _NUM, "name": _STR, "short_name": _STR, "notes": _STR})},
 })
 PAYSLIP_SCHEMA = _obj({
@@ -98,6 +99,7 @@ was ordered and has no prices.
 - time is the time of day as printed (for example "9:04 PM"); it is not part of date.
 - staff is the waiter, cashier or server named on the slip.
 - service_type is how the order is served, as printed (for example "Dine In", "Take Away").
+- store is the outlet or branch named on the slip after a label such as "Store" or "Outlet"; null when none is.
 - items: one entry per ordered item, in order. quantity is the number printed in front of it. name is the item as \
 printed, without the quantity and without a leading "*". When a second line repeats the item under a shorter \
 name, that line is short_name; put a short name that runs over two lines together. notes are the remarks printed \
@@ -130,54 +132,80 @@ not the bank.
 - period_start and period_end are the first and last day the statement covers. When only a statement date is \
 printed, that is period_end and period_start is null."""
 
-_ORDER_WORDS = re.compile(r"order list|order slip|kitchen order|\bk\.?o\.?t\b|table no|dine[ -]?in|take[ -]?away|"
+_ORDER_WORDS = re.compile(r"order list|order slip|order check|kitchen order|\bk\.?o\.?t\b|table no|dine[ -]?in|take[ -]?away|"
                           r"tapau|bungkus|waiter|\bpax\b|\bguests?\b", re.I)
 _PAYSLIP_WORDS = re.compile(r"pay ?slip|slip gaji|penyata gaji|salary slip|net pay|gaji bersih|basic (?:salary|pay)|"
                             r"gaji pokok|\bkwsp\b|\bepf\b|\bsocso\b|\bperkeso\b|\bpcb\b", re.I)
 _BILL_WORDS = re.compile(r"\bkwh\b|\bbil\b|tunggakan|caj semasa|current charges|amount due|jumlah (?:perlu|yang perlu) "
                          r"(?:di)?bayar|meter|bayar sebelum|pay before|due date|tarikh akhir|no\.? akaun|account no", re.I)
 _PRICE = re.compile(r"\d[.,]\d{2}(?!\d)")
-_BANK_WORDS = re.compile(r"statement period|tempoh penyataan|balance from previous statement|current account|"
-                         r"savings account|akaun semasa|akaun simpanan|statement of account|account statement|bank statement|penyata akaun|penyata bank|"
-                         r"opening balance|closing balance|balance b/?f|brought forward|baki awal|baki akhir|"
-                         r"beginning balance|ending balance", re.I)
+# What a bank's statement of an account prints, each thing under one name however often and in whichever
+# language a page says it ("Akaun Simpanan / Savings Account" is one thing said twice).
+_BANK_MARKS = (("period", r"statement period|tempoh penyataan"),
+               ("opening", r"balance from previous statement|opening balance|balance b/?f|brought forward|baki awal|"
+                           r"beginning balance"),
+               ("closing", r"closing balance|baki akhir|ending balance"),
+               ("current", r"current account|akaun semasa"), ("savings", r"savings account|akaun simpanan"),
+               ("named", r"statement of account|account statement|bank statement|penyata akaun|penyata bank"))
+_BANK_WORDS = re.compile("|".join(f"(?P<{name}>{words})" for name, words in _BANK_MARKS), re.I)
 # A bank statement names itself; "statement of account" / "opening balance" alone are
 # shared with ledgers and supplier statements, which are detected more specifically below.
 _BALANCE_KINDS = ("supplier_statement", "ledger", "loan_statement", "trial_balance", "aging_report",
                   "fleet_card_statement", "settlement_report", "instalment_schedule")
 _BANK_STRONG = re.compile(r"\bbank statement\b|penyata bank|penyata akaun", re.I)
+# the words only a utility's bill prints: an account number, a due date and an amount due stand on any paper that asks for money
+# (a meter as a bill names it, by its number or its reading: "meter" alone is a length on any hardware invoice, and in "odometer")
+_UTILITY = re.compile(r"\bkwh\b|\bbil\b|tunggakan|caj semasa|current charges|"
+                      r"\bmeter\s*(?:no\b|no\.|number|reading|read\b)|\b(?:no\.?|nombor|bacaan)\s*meter\b", re.I)
 
 
-def guess_type(text: str) -> str:
+def _statement_marks(text: str) -> int:
+    """How many different things of a bank's statement a text prints, each counted once in whichever
+    language and however often; none where all it shows is the kind of account, which every paper
+    of a bank names (a letter, a deposit slip)."""
+    marks = {m.lastgroup for m in _BANK_WORDS.finditer(text)}
+    return len(marks) if marks - {"current", "savings"} else 0
+
+
+def guess_type(text: str, sure: bool = False) -> str:
+    """The kind the words of a text point at, for choosing how to read a file sent for its fields;
+    "invoice" where they point at nothing. `sure`: for saying what a paper is, which asks for more:
+    a statement's marks are counted by what they say, and a bill needs a word of a utility's own."""
     dt = doctypes.guess(text)
     # A bank statement either names itself, or shows two balance phrases and is not a more
     # specific document (a ledger / supplier statement carries "opening/closing balance" too).
     # Only the kinds that are themselves statements of balances take precedence over a bank statement:
     # a real statement's own lines mention transfers, cheques and payments, which are other kinds' words.
-    if _BANK_STRONG.search(text) or (dt not in _BALANCE_KINDS
-                                     and len(set(m.lower() for m in _BANK_WORDS.findall(text))) >= 2):
+    marks = _statement_marks(text) if sure else len({m.group(0).lower() for m in _BANK_WORDS.finditer(text)})
+    if _BANK_STRONG.search(text) or (dt not in _BALANCE_KINDS and marks >= 2):
         return "bank_statement"
-    # an order list names a table or how it is served, and prints no prices
-    if len(set(m.lower() for m in _ORDER_WORDS.findall(text))) >= 2 and not _PRICE.search(text):
+    # an order list names a table or how it is served, and prints no prices, nor a word that only a bill prints
+    if len(set(m.lower() for m in _ORDER_WORDS.findall(text))) >= 2 and not orders.priced(text) and not orders._MONEY.search(text):
         return "order"
     if len(set(m.lower() for m in _PAYSLIP_WORDS.findall(text))) >= 3:
         return "payslip"
-    if len(set(m.lower() for m in _BILL_WORDS.findall(text))) >= 3:
+    if len(set(m.lower() for m in _BILL_WORDS.findall(text))) >= 3 and (not sure or _UTILITY.search(text)):
         return "utility_bill"
     if dt:
         return dt
     return "invoice"
 
 
-def _guess_pack(texts: list[str]) -> str:
+def may_be_order(text: str) -> bool:
+    """Whether a page may be an order slip, by its words alone: it carries a slip's title, or the guess by words
+    says so. Said before the page is read as anything, to decide whether its picture is searched for tick marks."""
+    return bool(orders.TITLE.search(text)) or guess_type(text) == "order"
+
+
+def _guess_pack(texts: list[str], sure: bool = False) -> str:
     """A document says what it is on its first pages: a policy schedule followed by thirty pages
     of wording is an insurance policy, whatever words the wording uses. The whole text decides
     only when the first pages name nothing."""
     for page in texts[:3] if len(texts) > 3 else []:
-        kind = guess_type(page)
+        kind = guess_type(page, sure)
         if kind != "invoice" or doctypes.guess(page):
             return kind
-    return guess_type("\n".join(texts))
+    return guess_type("\n".join(texts), sure)
 
 
 # --- cleaning what the model answered ----------------------------------------
@@ -359,8 +387,12 @@ def _number_forms(v: float) -> list[str]:
     return forms
 
 
+def _flat(text: str) -> str:
+    return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)  # 1,250.80 -> 1250.80
+
+
 def _number_in(v: float, text: str) -> bool:
-    flat = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)  # 1,250.80 -> 1250.80
+    flat = _flat(text)
     return any(re.search(rf"(?<![\d.]){re.escape(form)}(?!\d)", flat) for form in _number_forms(v))
 
 
@@ -370,33 +402,126 @@ def _found(value, text: str) -> bool:  # noqa: ANN001
     return _squash(value) in _squash(text)
 
 
+# what a page calls a field whose value is a small whole number, where it does not use the words of the field's name
+_SAID_AS = {"seating_capacity": r"seat|duduk|penumpang|passenger|\bpax\b|carrying",
+            "year_made": r"year|tahun|dibuat|manufactur",
+            "ncd_percent": r"\bncd\b|no\W*claim|tanpa\W*tuntutan"}
+
+
+def _alone(v: float, text: str) -> bool:
+    """Whether a whole number stands in a text as a number of its own: not inside a serial number, a date, a
+    time, an amount or a longer number."""
+    return bool(re.search(rf"(?<![0-9A-Za-z])(?<![0-9][/.,:\-]){int(abs(v))}(?![0-9A-Za-z])(?![/.,:\-][0-9])", text))
+
+
+# a month by its name, in English or Malay: a year after one is the year of a date ("12 MAR 2019")
+_MONTH = (r"\b(?:jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch)?|mac|apr(?:il)?|may|mei|june?|jul(?:y|ai)?|"
+          r"aug(?:ust)?|ogos|sept?(?:ember)?|oct(?:ober)?|okt(?:ober)?|nov(?:ember)?|dec(?:ember)?|dis(?:ember)?)")
+
+# a field whose name says it holds a count: never printed as an amount, so "Stamp Duty 5.00" shows no seats
+_COUNT = r"(?:^|_)(?:count|seats?|pax|passengers?|qty|quantity|(?:num|number|no)_of)(?:_|$)"
+
+
+def _in_dated(year: int, text: str) -> bool:
+    """Whether a year stands in a date that names its month: "12 MAR 2019", "12-MAR-2019", "2019-MAR-12",
+    "March 12, 2019"."""
+    month = rf"{_MONTH}(?![a-z])"
+    return bool(re.search(rf"{month}\.?[\s.,/\-]*{year}(?!\d)", text, re.I)
+                or re.search(rf"(?<!\d){year}[\s.,/\-]*{month}", text, re.I)
+                or re.search(rf"{month}\.?\s*\d{{1,2}}(?:st|nd|rd|th)?\s*,?\s*{year}(?!\d)", text, re.I))
+
+
+def _named(key: str, text: str) -> bool:
+    """Whether a line names a field. A field with words of its own on paper (`_SAID_AS`) is named only by
+    them: "Engine Capacity" does not name the seats, nor "Made in" the year."""
+    if key in _SAID_AS:
+        return bool(re.search(_SAID_AS[key], text, re.I))
+    names = [rf"\b{re.escape(word[:4])}" for word in key.split("_") if len(word) >= 3]
+    return bool(names) and bool(re.search("|".join(names), text, re.I))
+
+
+def _shown(key: str, value, text: str) -> bool:  # noqa: ANN001
+    """Whether a line shows a value the model gave to be the one its field means. Text and a number of some
+    length are their own proof: the same letters or the same amount do not stand twice on a page by chance. A
+    whole number under a hundred does (in an address, a date, a chassis number), and so does a year (in every
+    date of that year). So a small number counts where it is printed as an amount ("90.00"), or stands alone on
+    a line that names its field ("Seating Capacity : 5"); a year counts where it stands alone, and not in a
+    date that names its month unless the line names its field. A count, a year or a percent (`_SAID_AS`, or a
+    field whose name says it is a count, `_COUNT`) printed as an amount counts only where the line names it:
+    "Stamp Duty 5.00" is no seat count. Text of no letters or digits shows nothing, and text of a few characters
+    or a small number in words is held to the rules of a number; a figure with a leading zero (an IC number, a
+    postcode, a phone number) is text of its own."""
+    if isinstance(value, str):
+        squashed = _squash(value)
+        if not squashed:
+            return False
+        digits = value.strip()
+        if squashed.isdigit() and digits.isdigit():
+            if not digits.startswith("0"):
+                return _shown(key, int(digits), text)
+            # a figure with a leading zero ("050505015432", "01000") is text of its own; a short one ("05") is
+            # a small number, which counts where it stands alone on a line that names its field
+            if len(digits) <= 3:
+                return bool(re.search(rf"(?<![0-9A-Za-z])(?<![0-9][/.,:\-]){digits}(?![0-9A-Za-z])(?![/.,:\-][0-9])",
+                                      text)) and _named(key, text)
+            return _found(value, text)
+        if len(squashed) <= 3:
+            return bool(re.search(rf"(?<![0-9a-z]){re.escape(value.strip())}(?![0-9a-z])", text, re.I))
+    if not _found(value, text):
+        return False
+    if isinstance(value, str) or isinstance(value, bool) or not float(value).is_integer():
+        return True
+    flat = _flat(text)
+    if re.search(rf"(?<![\d.]){re.escape(f'{abs(value):.2f}')}(?!\d)", flat):  # printed as an amount: 2,000.00 is no year
+        if key not in _SAID_AS and not re.search(_COUNT, key, re.I) or _named(key, text):
+            return True
+    if 1900 <= abs(value) <= 2100:
+        return _alone(value, flat) and (not _in_dated(int(abs(value)), flat) or _named(key, text))
+    if abs(value) >= 100:
+        return True
+    return _alone(value, flat) and _named(key, text)
+
+
 def ground(fields: dict, list_key: Optional[str], pages: list[dict], check_rows: bool = True,
-           dates: tuple = ()) -> tuple[list[str], dict]:
+           dates: tuple = (), placed: bool = False) -> tuple[list[str], dict]:
     """Which values are not printed in the text (so the model made them up or
     changed them), and where on the page the others are. Dates and the document
-    type are rewritten on purpose and are not looked up."""
+    type are rewritten on purpose and are not looked up.
+
+    A value is given a place only where the line shows it to be the field's own (see `_shown`): a seat count
+    of 5 the model gave is not said to stand in the address that holds a 5. It is left without a place, which
+    the answer reports as `unverified`. `placed` says the values were taken from their places on the page by a
+    reader of the form, not given by the model: each is then where the page first holds it, as before."""
     whole = "\n".join(p["text"] for p in pages)
     missing, sources = [], {}
 
-    def locate(value) -> Optional[dict]:  # noqa: ANN001
-        for p in pages:
-            for ln in p.get("lines") or []:
-                if _found(value, ln["text"]):
-                    # confidence: how sure the reader was of that line; None for a PDF's own text, which is exact
-                    return {"page": p["page"], "box": ln["box"], "confidence": ln.get("confidence")}
-            if not p.get("lines") and _found(value, p["text"]):
-                return {"page": p["page"], "box": None, "confidence": None}
+    def locate(value, key: Optional[str] = None) -> Optional[dict]:  # noqa: ANN001
+        # a value a reader of the form took is first looked for on a line that shows it as the field's own, and
+        # only then where the page first holds it: a seat count read beside its label is not put in a chassis number
+        checks = [_found] if key is None else [lambda t: _shown(key, value, t)] + ([_found] if placed else [])
+        for check in checks:
+            def holds(text: str) -> bool:
+                return check(value, text) if check is _found else check(text)
+
+            for p in pages:
+                for ln in p.get("lines") or []:
+                    if holds(ln["text"]):
+                        # confidence: how sure the reader was of that line; None for a PDF's own text, which is exact
+                        return {"page": p["page"], "box": ln["box"], "confidence": ln.get("confidence")}
+                if not p.get("lines") and any(holds(line) for line in p["text"].split("\n")):
+                    return {"page": p["page"], "box": None, "confidence": None}
         return None
 
     for key, value in fields.items():
-        if value is None or isinstance(value, (list, dict)) or key in (list_key, "document_type", "currency", *dates) \
+        # a true or false is worked out from the page (a date that has passed, a stamp over a row), not printed on it
+        if value is None or isinstance(value, (bool, list, dict)) or key in (list_key, "document_type", "currency", *dates) \
                 or "date" in key \
                 or key.startswith("period_"):
             continue
         if not _found(value, whole):
             missing.append(key)
             continue
-        where = locate(value)
+        where = locate(value, key)
         if where:
             sources[key] = where
     if list_key:  # where each row is on the page: the line that holds its longest piece of text
@@ -418,6 +543,26 @@ def ground(fields: dict, list_key: Optional[str], pages: list[dict], check_rows:
     return missing, sources
 
 
+_TODAYS_CERTIFICATE = re.compile(r"sijil\s*pemilikan\s*kenderaan|vehicle\s*ownership\s*certificate", re.I)
+
+
+def _borrowed(kind: str, fields: dict, text: str) -> list:
+    """The fields a model fills from elsewhere on a paper that does not print them, by name. Asked for a
+    financier, it gives a schedule that names none its insurer or its policyholder; asked for the seats, it
+    gives today's ownership certificate, which prints none, a digit out of another number."""
+    out = []
+    lender = fields.get("financier_name")
+    if kind == "motor_insurance" and isinstance(lender, str) and _squash(lender):
+        others = [_squash(v) for v in (fields.get("insurer_name"), fields.get("insured_name")) if isinstance(v, str)]
+        if any(o and (o == _squash(lender) or min(len(o), len(_squash(lender))) >= 8 and (o in _squash(lender) or _squash(lender) in o))
+               for o in others):
+            out.append("financier_name")
+    if kind == "vehicle_registration" and fields.get("seating_capacity") is not None and _TODAYS_CERTIFICATE.search(text) \
+            and not re.search(_SAID_AS["seating_capacity"], text, re.I):
+        out.append("seating_capacity")
+    return out
+
+
 # --- putting it together --------------------------------------------------------
 def _rules() -> str:
     order = "day/month/year" if get_settings().date_order == "dmy" else "month/day/year"
@@ -437,14 +582,31 @@ def _failed(checks: list[dict]) -> str:
     return "\n".join(f"- {c['name']}: {c['detail']}" for c in checks if c["passed"] is False)
 
 
+def _ask_again(kind_rules: str, schema: dict, text: str, feedback: str, took: float) -> Optional[tuple]:
+    """A second reading, told which checks the first failed; None where there is none to be had. The
+    first answer is a whole answer with a check that failed, so it is never lost to the second try:
+    the model is not asked again when the request has less time left than the first reading took
+    (`took`, in seconds), and a second reading that fails is given up."""
+    left = llm.time_left()
+    if left is not None and left < took:
+        return None
+    try:
+        return _ask(kind_rules, schema, text, feedback)
+    except ApiError:
+        return None
+
+
 def _sale(pages: list[dict], texts: list[str], wanted: str) -> dict:
     limit = get_settings().llm_context * 2  # characters; leaves the model room to answer
     text = "\n\n".join(f"--- page {p['page']} ---\n{t}" for p, t in zip(pages, texts))
     truncated = len(text) > limit
+    began = time.monotonic()
     fields, bad_dates = _ask(_SALE, SALE_SCHEMA, text[:limit])
     checks, attempts = sale_checks(fields), 1
-    if _failed(checks):  # one more reading, told what did not add up; keep it only if it is better
-        again, again_dates = _ask(_SALE, SALE_SCHEMA, text[:limit], _failed(checks))
+    # one more reading, told what did not add up; keep it only if it is better
+    second = _ask_again(_SALE, SALE_SCHEMA, text[:limit], _failed(checks), time.monotonic() - began) if _failed(checks) else None
+    if second:
+        again, again_dates = second
         again_checks, attempts = sale_checks(again), 2
         if sum(c["passed"] is False for c in again_checks) < sum(c["passed"] is False for c in checks):
             fields, bad_dates, checks = again, again_dates, again_checks
@@ -455,37 +617,64 @@ def _sale(pages: list[dict], texts: list[str], wanted: str) -> dict:
 
 
 def order_checks(f: dict) -> list[dict]:
-    """An order list has no amounts to add up; what can be checked is that every item has a quantity."""
+    """An order list has no amounts to add up; what can be checked is that every item has a quantity, and, on a
+    slip that prints a box to tick at the end of its rows, that the box of every item was found."""
     without = [i + 1 for i, it in enumerate(f["items"]) if it["quantity"] is None]
-    return [_check("item_quantities", None if not f["items"] else not without,
-                   "no items were found" if not f["items"] else
-                   f"no quantity on item(s) {without}" if without else
-                   f"all {len(f['items'])} item(s) have a quantity")]
+    out = [_check("item_quantities", None if not f["items"] else not without,
+                  "no items were found" if not f["items"] else
+                  f"no quantity on item(s) {without}" if without else
+                  f"all {len(f['items'])} item(s) have a quantity")]
+    unread = [i + 1 for i, it in enumerate(f["items"]) if it.get("ticked") is None]
+    if unread and len(unread) < len(f["items"]):  # some rows have a box: a row without one was not followed
+        out.append(_check("tick_boxes", False, f"the tick box of item(s) {unread} could not be read"))
+    return out
 
 
-def _order_marks(fields: dict, pages: list[dict]) -> None:
-    """What the paper says beside each item, which the model does not see: a pen stroke through
-    its quantity (struck) and whether the [ ] at the end of its row is filled (ticked; None when
-    the slip prints no such box). A quantity the model left out is taken from the item's line."""
+def _span(line: dict) -> tuple:
+    xs, ys = [q[0] for q in line["box"]], [q[1] for q in line["box"]]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _order_marks(fields: dict, pages: list[dict], rows: Optional[list] = None) -> None:
+    """What the paper says beside each item, which neither the model nor a reader of lines sees: a pen stroke
+    through its quantity (struck) and whether the [ ] or the square at the end of its row is filled (ticked; None
+    when the slip prints no such box). The marks are joined to the items by place, never by their words: the same
+    dish may stand on two rows. `rows` gives the lines of each item's row, where the reader by position found the
+    items; the model names no places, so there each item's line is looked up by its name, in order. A quantity
+    the model left out is taken from the item's line."""
     lines = [ln for p in pages for ln in p.get("lines") or []]
-    ticks = {b["label"]: b["checked"] for p in pages for b in p.get("list_marks") or [] if b.get("label")}
+    spans = [_span(ln) for ln in lines]
+    ticks = {tuple(b["row"]): b["checked"] for p in pages for b in p.get("list_marks") or [] if b.get("row")}
     used: set = set()
-    for item in fields.get("items") or []:
+    for n, item in enumerate(fields.get("items") or []):
         name = " ".join(str(item.get("name") or "").lower().split())
         item["struck"], item["ticked"] = False, None
-        if not name:
-            continue
-        for n, ln in enumerate(lines):
-            m = re.match(r"^(\d{1,3})\s+(.*)$", ln["text"])
-            rest = " ".join((m.group(2) if m else ln["text"]).lower().split()).lstrip("* ")
-            if n in used or not (rest == name or rest.startswith(name) or name.startswith(rest) and len(rest) >= 4):
-                continue
-            used.add(n)
-            item["struck"] = bool(ln.get("struck"))
-            item["ticked"] = ticks.get(ln["text"])
-            if item.get("quantity") is None and m:
-                item["quantity"] = float(m.group(1))
-            break
+        own: list = []  # which lines are this item's row
+        if rows is not None:
+            own = [k for k, sp in enumerate(spans) if n < len(rows) and any(tuple(sp) == tuple(r) for r in rows[n])]
+        elif name:
+            def same(text: str) -> bool:
+                return text == name or text.startswith(name) or name.startswith(text) and len(text) >= 4
+            for k, ln in enumerate(lines):
+                # the item's own line, whole ("100 PLUS", its quantity a piece of its own) or less the quantity in front of it
+                whole = " ".join(ln["text"].lower().split()).lstrip("* ")
+                m = re.match(r"^(\d{1,3})\s+(.*)$", ln["text"])
+                less = " ".join(m.group(2).lower().split()).lstrip("* ") if m else None
+                if k in used or not (same(whole) or (less is not None and same(less))):
+                    continue
+                used.add(k)
+                if item.get("quantity") is None and m and not same(whole):
+                    item["quantity"] = float(m.group(1))
+                mid, high = (spans[k][1] + spans[k][3]) / 2, spans[k][3] - spans[k][1]
+                own = [k] + [j for j, sp in enumerate(spans) if j != k and j not in used  # what else stands on its row
+                             and abs((sp[1] + sp[3]) / 2 - mid) < 0.5 * max(high, sp[3] - sp[1]) and len(lines[j]["text"].strip()) <= 3]
+                break
+        for k in own:
+            item["struck"] = item["struck"] or bool(lines[k].get("struck"))
+            if lines[k].get("quantity_unsure"):
+                item["quantity"] = None  # a stroke hides it and the slip's clean digits do not tell it: what the text says is a guess
+            if item["ticked"] is None:
+                item["ticked"] = ticks.get(tuple(spans[k]))
 
 
 def _order(pages: list[dict], texts: list[str]) -> dict:
@@ -573,10 +762,12 @@ def _simple(kind: str, rules: str, schema: dict, checks, list_key: Optional[str]
     """One reading by the model of the whole document, and one more when a check fails."""
     limit = get_settings().llm_context * 2
     text = "\n\n".join(f"--- page {p['page']} ---\n{t}" for p, t in zip(pages, texts))
+    began = time.monotonic()
     fields, bad_dates = _ask(rules, schema, text[:limit])
     found, attempts = checks(fields), 1
-    if _failed(found):
-        again, again_dates = _ask(rules, schema, text[:limit], _failed(found))
+    second = _ask_again(rules, schema, text[:limit], _failed(found), time.monotonic() - began) if _failed(found) else None
+    if second:
+        again, again_dates = second
         again_checks, attempts = checks(again), 2
         if sum(c["passed"] is False for c in again_checks) < sum(c["passed"] is False for c in found):
             fields, bad_dates, found = again, again_dates, again_checks
@@ -605,7 +796,7 @@ def catalogue() -> list[dict]:
              "checks": ["running_balances", "balance_reconciles", "printed_totals"]}
             for t, label in zip(STATEMENT_TYPES, ("Bank statement", "Credit card statement", "E-wallet statement"))]
     for t, label, schema, rows, checks in (
-            ("order", "Order list", ORDER_SCHEMA, "items", ["item_quantities"]),
+            ("order", "Order list", ORDER_SCHEMA, "items", ["item_quantities", "tick_boxes"]),
             ("payslip", "Payslip", PAYSLIP_SCHEMA, "lines", ["earnings_sum", "deductions_sum", "net_pay"]),
             ("utility_bill", "Utility bill", BILL_SCHEMA, None, ["total_due"])):
         out.append({"type": t, "label": label, "fields": [n for n in schema["properties"] if n != rows], "rows": rows,
@@ -617,6 +808,10 @@ def catalogue() -> list[dict]:
     out.append({"type": "table_grid", "label": "A table with merged cells (structure model, pictures only)",
                 "fields": ["html", "cells", "merged_cells"], "rows": "grid", "checks": []})
     out.append({"type": "custom", "label": "My own list of fields", "fields": [], "rows": None, "checks": []})
+    for entry in out:  # the versions or layouts of a kind that an answer tells apart (`document_layout`): none for most
+        entry["layouts"] = [{"layout": code, "label": text} for code, text in LAYOUTS.get(entry["type"], ({},))[0].items()]
+        # how a page can show that it is this kind (POST /v1/analyse): by its form, its heading or its words
+        entry["identified_by"] = identified_by(entry["type"])
     return out
 
 
@@ -670,15 +865,18 @@ def _statement_by_model(pages: list[dict], texts: list[str], owed: bool = False)
         if not text.strip():
             continue
         truncated = truncated or len(text) > limit
+        began = time.monotonic()
         got, dates = _ask(_STATEMENT, STATEMENT_SCHEMA, text[:limit])
-        attempts += 1
+        attempts, took = attempts + 1, time.monotonic() - began
         start = got["opening_balance"] if got["opening_balance"] is not None else last_balance
         repaired_here = repair_balances(got["transactions"], start, owed)
         bad = broken_balances(got["transactions"], start, owed)
-        if bad:  # read this page once more, told which lines do not follow
-            again, again_dates = _ask(_STATEMENT, STATEMENT_SCHEMA, text[:limit],
-                                      f"- running_balances: the balance does not follow on transaction(s) {bad[:20]} "
-                                      "of this page. Check debit against credit, and missed or doubled lines.")
+        # read this page once more, told which lines do not follow
+        second = _ask_again(_STATEMENT, STATEMENT_SCHEMA, text[:limit],
+                            f"- running_balances: the balance does not follow on transaction(s) {bad[:20]} "
+                            "of this page. Check debit against credit, and missed or doubled lines.", took) if bad else None
+        if second:
+            again, again_dates = second
             attempts += 1
             again_start = again["opening_balance"] if again["opening_balance"] is not None else last_balance
             again_repaired = repair_balances(again["transactions"], again_start, owed)
@@ -748,7 +946,11 @@ def _upside_down(pages: list[dict]) -> list[dict]:
     for p in pages:
         w, h = p.get("width") or 0, p.get("height") or 0
         lines = [{**ln, "box": [[w - x, h - y] for x, y in ln["box"]]} for ln in p.get("lines") or []]
-        out.append({**p, "lines": lines})
+        # what was found beside a list's rows in the picture, each with the line it stands beside, is turned with them
+        marks = [{**m, "box": [[w - x, h - y] for x, y in m["box"]],
+                  **({"row": [w - m["row"][2], h - m["row"][3], w - m["row"][0], h - m["row"][1]]} if m.get("row") else {})}
+                 for m in p.get("list_marks") or []]
+        out.append({**p, "lines": lines, **({"list_marks": marks} if "list_marks" in p else {})})
     return out
 
 
@@ -760,7 +962,8 @@ def _upside_down(pages: list[dict]) -> list[dict]:
 _SALES = (("credit_note", r"credit\s*note|nota\s*kredit"), ("debit_note", r"debit\s*note|nota\s*debit"),
           ("delivery_order", r"delivery\s*order|pesanan\s*penghantaran"), ("purchase_order", r"purchase\s*order|pesanan\s*belian"),
           ("quotation", r"quotation|sebut\s*harga"), ("invoice", r"invoice|invois"), ("receipt", r"receipt|resit"),
-          ("payslip", r"pay\s*slip|slip\s*gaji|salary\s*slip|penyata\s*gaji"), ("order", r"order\s*list|senarai\s*pesanan"))
+          ("payslip", r"pay\s*slip|slip\s*gaji|salary\s*slip|penyata\s*gaji"), ("order", r"order\s*(?:list|check|slip|chit|ticket)|kitchen\s*(?:order|copy|slip)|captain'?s?\s*order|k\.?o\.?t|"
+                     r"senarai\s*pesanan|pesanan\s*dapur"))
 # a sales paper's own number, as a label with its value: "Invoice No: INV-17", "No. Resit : 0042"
 _OWN_NUMBER = re.compile(r"^(?:tax\s+)?(?P<en>invoice|receipt|quotation|credit\s*note|debit\s*note|delivery\s*order|purchase\s*order)"
                          r"\s*(?:no|number|num|#)\b\.?|^no\.?\s*(?P<ms>invois|resit|sebut\s*harga)\b", re.I)
@@ -786,7 +989,7 @@ _A_BANK = re.compile(r"\bbank\b|maybank|cimb|\brhb\b|ambank|\bbsn\b|hsbc|ocbc|\b
                      r"\bhlb\b|standard\s*chartered|alliance|\bpidm\b", re.I)  # PIDM: the deposit insurer every account names
 
 
-def _heading_kind(text: str) -> Optional[str]:
+def _titled(text: str) -> Optional[str]:
     """The kind a page's heading names: a sales paper, a payslip or a bank statement. A heading is
     a short piece of a line that holds the title and nothing but the words a title goes with. The
     same word as a label ("Invoice No: 17", on a utility bill too) or in a sentence ("we
@@ -799,16 +1002,25 @@ def _heading_kind(text: str) -> Optional[str]:
         if not words or len(piece.split()) > 5 or not piece[:1].isupper():
             continue
         m = _SALE_TITLE.search(piece)  # "INVOIS CUKAI / TAX INVOICE" holds its title twice: the first names it
-        if m and all(w in _TITLE_WORDS for w in re.findall(r"[a-z]+", _SALE_TITLE.sub(" ", piece).lower())):
+        if m and all(w in _TITLE_WORDS for w in re.findall(r"[a-z]+", _SALE_TITLE.sub(" ", piece).lower())) \
+                and not (m.lastgroup == "order" and (orders.priced(text) or orders._MONEY.search(text))):  # with prices it is a bill
             return m.lastgroup
         m = _STATEMENT_TITLE.search(piece)
         if m and all(w in _STATEMENT_WORDS for w in words) and _A_BANK.search("\n".join(top[:15])):
             return "bank_statement"
+    return None
+
+
+def _marked(text: str) -> Optional[str]:
+    """The kind a page with no heading shows itself to be by what it prints: a bank's statement or a
+    sales paper. Less than a heading: it is what the page looks like, and other papers look alike
+    (an e-wallet's, a card's and a supplier's statement print a period and two balances too)."""
+    top = text.splitlines()[:25]
     # A bank's statement often has no heading at all: it is then the paper of a bank (named at the top) that
     # prints two of what such a statement prints (its period, an opening and a closing balance, the kind of
     # account), and is not a loan's, a card's or a supplier's statement.
     start = "\n".join(top[:15])
-    printed = len({m.lower() for m in _BANK_WORDS.findall("\n".join(text.splitlines()[:60]))})
+    printed = _statement_marks("\n".join(text.splitlines()[:60]))
     if not _NOT_AN_ACCOUNT.search(start) and (printed >= 3 or (printed >= 2 and _A_BANK.search(start))):
         return "bank_statement"
     # No heading: a sales paper is then known by its own number, the first such label near the top that
@@ -825,6 +1037,12 @@ def _heading_kind(text: str) -> Optional[str]:
     return None
 
 
+def _heading_kind(text: str) -> Optional[str]:
+    """The kind a page names itself as without being a form: by its heading, else by what a page
+    with no heading prints."""
+    return _titled(text) or _marked(text)
+
+
 # the readers that go by position, each with its own strict test of whether a page is its form
 def _is(kind: str, test):  # noqa: ANN001, ANN202
     return lambda lines: kind if test(lines) else None
@@ -833,11 +1051,21 @@ def _is(kind: str, test):  # noqa: ANN001, ANN202
 # in this order; the licence test says which of the two cards it is
 NAMERS = (_is("vehicle_registration", vehicle.is_certificate), _is("road_tax", roadtax.is_disc), licence.card_kind,
           _is("mykad", mykad.is_card), _is("driver_permit", permits.is_permit), _is("vehicle_inspection", permits.is_inspection),
-          _is("insurance_endorsement", insurance.is_endorsement), _is("motor_insurance", insurance.is_motor))
+          _is("insurance_endorsement", insurance.is_endorsement), _is("motor_insurance", insurance.is_motor),
+          _is("order", orders.is_slip))
+
+
+MAX_LINE = 500  # characters. No form prints a line this long, and a PDF's stored text may hold one of any length
+
+
+def _of_a_form(lines: list) -> list:
+    """The lines a form could print: what a test or a reader of a form is given to look at. A
+    line of any length costs a pattern that looks along it that much more work."""
+    return [ln for ln in lines if len(ln.get("text") or "") <= MAX_LINE]
 
 
 def _form_of(lines: list) -> Optional[str]:
-    lines = headings.level(lines)  # the page's own print: not a stamp or a watermark laid across it
+    lines = headings.level(_of_a_form(lines))  # the page's own print: not a stamp or a watermark laid across it
     for which in NAMERS:
         try:
             kind = which(lines)
@@ -848,19 +1076,36 @@ def _form_of(lines: list) -> Optional[str]:
     return None
 
 
-def name_form(pages: list[dict]) -> tuple:
+def name_form(pages: list[dict], texts: Optional[list] = None) -> tuple:
     """(kind, turned): the form the document is, by its first pages in their order, and whether
     the page that showed it had to be turned half a circle (a page photographed upside down is
-    read line by line all the same; only the places are turned). (None, False) when it is none."""
-    for page in pages[:3]:  # a document says what it is on its first pages; the first page that does names it
-        if not page.get("lines"):
-            continue
-        kind = _form_of(page["lines"])
-        if kind:
-            return kind, False
-        kind = _form_of(_upside_down([page])[0]["lines"])
-        if kind:
-            return kind, True
+    read line by line all the same; only the places are turned). (None, False) when it is none.
+    With `texts` (the text of each page), a page in front that names itself by its heading names
+    the document (as `identify` has it): a form behind it does not, unless that heading may stand
+    over the form too (the receipt for a vehicle's licence in front of the disc, see `_may_be`)."""
+    # an order slip among other pages (its bill, the rest of a long slip) does not name the file: its reader by
+    # position takes one page, and the pages together are read as what their words say
+    several = sum(1 for p in pages if p.get("lines")) > 1
+    front = []  # (kind, text) of each page in front that names itself by its heading
+
+    def ahead(kind: str) -> bool:
+        # the receipt the department gives for a vehicle's licence, in front of the disc, says so in any wording
+        return all((named == "receipt" and kind == "road_tax" and bool(_LICENCE_PAID.search(text)))
+                   or _may_be(kind, named, "heading", text) for named, text in front)
+
+    for n, page in enumerate(pages[:3]):  # a document says what it is on its first pages; the first page that does names it
+        if page.get("lines"):
+            kind = _form_of(page["lines"])
+            if kind and not (several and kind in MODEL_TOO):
+                return (kind, False) if ahead(kind) else (None, False)
+            kind = _form_of(_upside_down([page])[0]["lines"])
+            if kind and not (several and kind in MODEL_TOO):
+                return (kind, True) if ahead(kind) else (None, False)
+        if texts is not None:
+            text = texts[n] if n < len(texts) and texts[n] else page.get("text") or ""
+            named = _heading_kind(text)
+            if named:
+                front.append((named, text))
     return None, False
 
 
@@ -877,6 +1122,202 @@ def identify(pages: list[dict], texts: list[str]) -> Optional[str]:
     return None
 
 
+# How a page can show what it is. The kinds a strict test of a page names ("form"), the kinds a heading names
+# ("heading": a sales paper, a payslip, an order list, a bank's statement), and every other kind that has
+# words of its own ("words"). The words of a page are the weakest of the three: they never name a kind that
+# has a test or a heading of its own, since that test looked at the page and did not find it. A sales paper
+# and a bank's statement that carry no heading are known by what they print (their own number, a period
+# and balances): no more than words either.
+STRICT_KINDS = ("vehicle_registration", "road_tax", "driving_licence", "vocational_licence", "mykad", "driver_permit",
+                "vehicle_inspection", "insurance_endorsement", "motor_insurance")
+HEADED_KINDS = tuple(kind for kind, _ in _SALES) + ("bank_statement",)
+_MARKED_KINDS = tuple(dict.fromkeys(_OWN_KIND.values())) + ("bank_statement",)  # what `_marked` can answer
+# the values of `type` that say how to read a file, not what a document is
+WAYS_OF_READING = ("auto", "custom", "table", "table_grid")
+MAX_EXPECTED = 10
+
+
+def identified_by(kind: str) -> list:
+    """How a page can show that it is this kind, as POST /v1/analyse says it under `named_by`.
+    Empty: nothing a page shows names this kind, and a document is never found to match it."""
+    if kind in STRICT_KINDS:
+        return ["form"]
+    if kind in HEADED_KINDS:  # an order slip is a form too, read by position; an order list has only its heading
+        return (["form"] if kind in FORMS else []) + (["heading", "words"] if kind in _MARKED_KINDS else ["heading"])
+    return ["words"] if _words_of(kind) is not None else []
+
+
+def clean_expect(values: list) -> Optional[list]:
+    """The kinds a caller says a document should be, each once and in the order given; None for none.
+    A value that is no kind of document is refused: an expectation that could never be met would
+    answer "not what was expected" for every file."""
+    kinds = list(dict.fromkeys(values))
+    unknown = [k for k in kinds if k not in TYPES or k in WAYS_OF_READING]
+    if unknown:  # said back with nothing in it but what a kind's name can hold
+        raise ApiError(422, "bad_expect", "expect takes kinds of document as GET /v1/types lists them (not auto, custom, "
+                       "table or table_grid); not one of them: " + ", ".join(re.sub(r"[^a-z0-9_]", "?", k)[:40] for k in unknown[:5]))
+    if len(kinds) > MAX_EXPECTED:
+        raise ApiError(422, "bad_expect", f"expect takes at most {MAX_EXPECTED} kinds")
+    return kinds or None
+
+
+def _words_of(kind: str):  # noqa: ANN202
+    """The words a kind is known by where nothing but words tells it; None for a kind that has none."""
+    if kind == "utility_bill":
+        return _BILL_WORDS
+    return doctypes.DOCS[kind]["words"] if kind in doctypes.DOCS else None
+
+
+def by_words(texts: list[str]) -> Optional[str]:
+    """The kind the words of a text point at. Weaker than a name: nothing is checked but which
+    kind's words the text uses most. None where the words point at nothing, or at a kind that has
+    a test or a heading of its own: a form is known by its form and a headed paper by its heading,
+    whether or not the text came with the places a test needs."""
+    if not any(t.strip() for t in texts):
+        return None
+    kind = _guess_pack(texts, sure=True)
+    # "invoice" is what the guess falls back on, not a finding
+    return None if kind == "invoice" or kind in HEADED_KINDS or kind in STRICT_KINDS else kind
+
+
+# a receipt that names the vehicle's licence or the department that issues it, anywhere on it
+_LICENCE_PAID = re.compile(r"lesen\s*kenderaan\s*motor|\blkm\b|cukai\s*jalan|road\s*tax|jabatan\s*pengangkutan\s*jalan|\bjpj\b", re.I)
+_LICENCE_RECEIPT = re.compile(r"\W*lesen\s*kenderaan\s*motor(?:\s*\(?\s*lkm\s*\)?)?\W*", re.I)
+
+
+def _may_be(want: str, kind: str, how: str, text: str) -> bool:
+    """Whether a page that names itself `kind` could still be the expected kind `want`, so that its
+    name does not show the document to be something else.
+
+    What a page with no heading prints is too little to deny anything. A form's own test looked at
+    the page: it is that form and nothing else. A heading names a family more than a kind, and the
+    catalogue holds kinds that are a sales paper or a statement under a more exact name: a bank's
+    heading stands over a card's and an e-wallet's statement too, a till receipt is headed as an
+    invoice, the receipt for a vehicle's licence is headed as a receipt, and a paper headed as an
+    invoice or a receipt that uses two of the expected kind's own words (a clinic's bill, a
+    workshop's estimate) may well be that kind."""
+    if how == "words":
+        return True
+    if how == "form":
+        return False
+    if kind in STATEMENT_TYPES and want in STATEMENT_TYPES:
+        return True
+    if kind == "invoice" and want == "receipt":  # a shop's till receipt is headed "TAX INVOICE" as often as not
+        return True
+    if kind == "receipt" and want == "road_tax":  # its title on a line of its own: the receipt for that licence
+        return any(_LICENCE_RECEIPT.fullmatch(piece) for piece in re.split(r"\n|\s{2,}", text))
+    words = None if want in STRICT_KINDS or want in HEADED_KINDS else _words_of(want)
+    if words is None:
+        return False
+    used = {m.lower() for m in words.findall(text)}
+    return len(used) >= 2 and (want != "utility_bill" or bool(_UTILITY.search(text)))
+
+
+def describe(pages: list[dict], texts: list[str], expected: Optional[list] = None) -> dict:
+    """What a document is, how that is known and, where the caller expects certain kinds, whether
+    it is one of them. It goes by the pages alone: never by the model, and never by what a reader
+    can make of a page it is told to read.
+
+    Each of the first three pages may say what it is: by the form it is (`named_by` "form"), else
+    by its heading ("heading"), else, with no heading, by what a statement or a sales paper prints
+    ("words": no more than that). The first page that says so names the document.
+
+    With `expected`, `matches_expected` is true where a page names an expected kind (the first
+    that does: a file may hold the expected paper behind another), or where the words of the text,
+    left of the pages that are forms, point at one. It is false only where the document's first
+    page says it is something else, by its form or its heading, and that name leaves none of the
+    expected kinds open (see `_may_be`). Everything between is None, cannot tell: a page in front
+    that says nothing, a name that words alone gave, a heading that fits the expected kind too.
+    `also` lists what else the first pages are."""
+    def text_of(n: int) -> str:
+        return texts[n] if n < len(texts) and texts[n] else pages[n].get("text") or ""
+
+    named = []  # (position, kind, how) for each of the first pages that says what it is
+    for n, page in enumerate(pages[:3]):
+        kind, how = name_form([page])[0], "form"
+        if not kind:
+            kind, how = _titled(text_of(n)), "heading"
+        if not kind:
+            kind, how = _marked(text_of(n)), "words"
+        if kind:
+            named.append((n, kind, how))
+    forms = {n for n, _, how in named if how == "form"}
+    # what the words say is asked of the pages no form's test has claimed: that test looked, the words only count
+    worded = by_words([t for n, t in enumerate(texts) if n not in forms])
+    met = next((found for found in named if expected and found[1] in expected), None)
+    if met or (named and not (expected and worded in expected)):
+        at, kind, how = met or named[0]
+        number, matches = pages[at].get("page", at + 1), (True if met else None)
+        first = next((n for n in range(len(pages[:3])) if text_of(n).strip()), None)
+        if expected and not met and at == first and not any(_may_be(want, kind, how, text_of(at)) for want in expected):
+            matches = False
+    else:
+        kind, how, number = worded, "words" if worded else None, None
+        matches = True if kind and expected and kind in expected else None
+    also = []
+    for at, other, _ in named:
+        entry = {"page": pages[at].get("page", at + 1), "type": other, "label": label(other)}
+        if other != kind and entry not in also:
+            also.append(entry)
+    has_text = any(t.strip() for t in texts) or any((p.get("text") or "").strip() for p in pages)
+    layout = layout_of(kind, pages)
+    return {"type": kind, "label": label(kind), "layout": layout, "layout_label": layout_label(kind, layout),
+            "named_by": how, "page": number,
+            # why there is no name: nothing could be read at all, or what was read is no paper this service can name
+            "reason": None if kind else "not_recognised" if has_text else "no_text",
+            "expected": list(expected) if expected else None, "matches_expected": matches, "also": also}
+
+
+# a payslip's words for the pay itself: EPF, SOCSO and PCB are paid and taken on a bank's lines and a tax form too
+_PAY_WORDS = re.compile(r"pay ?slip|slip gaji|penyata gaji|salary slip|net pay|gaji bersih|basic (?:salary|pay)|gaji pokok", re.I)
+
+
+def _sentence(piece: str) -> bool:
+    """Whether a piece of a line reads as a sentence (a letter's, a notice's) rather than a label or a title."""
+    words = re.findall(r"[A-Za-z]+", piece)
+    return len(words) >= 6 and (piece.rstrip().endswith((".", "!", "?")) or sum(w.islower() for w in words) >= 4)
+
+
+def _choice_hits(kind: str, text: str) -> int:
+    """How many different words of a kind a text uses, for choosing between expected kinds. A catalogue
+    kind counts as doctypes counts it (its name on a line of its own where it has one); a payslip by a
+    payslip's words, where one says pay (deductions alone stand on a bank's lines too); a utility's bill by
+    a bill's words, and only where it prints a word no other paper that asks for money prints (an invoice
+    has an amount due and a due date too). A word inside a sentence is a letter's, not a label: not counted."""
+    if kind in doctypes.DOCS:
+        return doctypes.hits(kind, text)
+    words = _PAYSLIP_WORDS if kind == "payslip" else _words_of(kind)
+    if words is None:
+        return 0
+    text = "\n".join(p for p in re.split(r"\n|\s{2,}", text) if not _sentence(p))
+    if (kind == "utility_bill" and not _UTILITY.search(text)) or (kind == "payslip" and not _PAY_WORDS.search(text)):
+        return 0
+    return len({m.lower() for m in words.findall(text)})
+
+
+def choose(expected: list, pages: list[dict], texts: list[str]) -> Optional[str]:
+    """Which of several expected kinds to read a document as, when its pages do not say which it
+    is: the one whose reader by position can read the pages, either way up; else the one whose
+    own words the text uses (at least three of them, and more than any other expected kind's);
+    else None. Only an answer that does not hang on the order the kinds were sent in is given:
+    two readers that both take the pages, or two kinds with as many words, are no answer. This
+    only chooses how to read a paper on the caller's word; it says nothing about what the paper is."""
+    read = []
+    for kind in expected:
+        try:
+            if kind in FORMS and (FORMS[kind](pages) or FORMS[kind](_upside_down(pages))):
+                read.append(kind)
+        except Exception:  # noqa: BLE001 - a reader that cannot follow a page has not read it
+            continue
+    if read:
+        return read[0] if len(read) == 1 else None
+    text = "\n".join(texts)
+    hits = {kind: _choice_hits(kind, text) for kind in expected}
+    best = max(hits.values(), default=0)
+    most = [kind for kind in expected if hits.get(kind) == best]
+    return most[0] if best >= 3 and len(most) == 1 else None
+
+
 def label(kind: Optional[str]) -> Optional[str]:
     """The name of a kind as people say it: "Driving licence" for driving_licence."""
     if kind is None:
@@ -887,17 +1328,76 @@ def label(kind: Optional[str]) -> Optional[str]:
 def _own_print(read):  # noqa: ANN001, ANN202
     """A reader by position, given each page's own print only: a stamp or a watermark laid across the page at
     another angle would be taken for a value where it happens to stand (an app's "Registration" for a name).
-    The stamp's own lines are passed beside them (`across`), for a reader that says where a stamp lay."""
+    The stamp's own lines are passed beside them (`across`: the ones the reader of the picture marked; `laid`:
+    every line left out of the page's own print), for a reader that says where a stamp lay or what it says."""
     def own(page: dict) -> dict:
-        lines = page.get("lines") or []
-        return {**page, "lines": headings.level(lines), "across": [ln for ln in lines if ln.get("across")]}
+        lines = _of_a_form(page.get("lines") or [])
+        level = headings.level(lines)
+        kept = {id(ln) for ln in level}
+        return {**page, "lines": level, "across": [ln for ln in lines if ln.get("across")],
+                "laid": [ln for ln in lines if id(ln) not in kept]}
     return lambda pages, *more, **named: read([own(p) for p in pages], *more, **named)
 
 
 FORMS = {kind: _own_print(read) for kind, read in {
     "vehicle_registration": vehicle.parse, "road_tax": roadtax.parse, "vocational_licence": _licence("vocational_licence"),
     "driving_licence": _licence("driving_licence"), "mykad": mykad.parse, "driver_permit": permits.evp,
-    "vehicle_inspection": permits.inspection, "motor_insurance": insurance.parse}.items()}
+    "vehicle_inspection": permits.inspection, "motor_insurance": insurance.parse, "order": orders.parse}.items()}
+# a kind that the model reads where its reader by position cannot follow the paper: an order slip of another build
+MODEL_TOO = ("order",)
+
+# The kinds that come in more than one version or layout, each with its codes (and what people call them) and
+# what tells which of them a page is. An answer says it as `document_layout`. A code names its kind, so it
+# cannot be taken for another kind's. Every other kind has none: the two designs of the identity card, an old
+# and a new licence card or a cover note and a schedule are not told apart, and are not guessed at.
+LAYOUTS = {"vehicle_registration": (vehicle.LAYOUTS, vehicle.layout), "road_tax": (roadtax.LAYOUTS, roadtax.layout),
+           "vehicle_inspection": (permits.INSPECTION_LAYOUTS, permits.inspection_layout)}
+
+
+def layout_label(kind: Optional[str], layout: Optional[str]) -> Optional[str]:
+    """A layout's name as people say it; None for no layout, or for one the kind does not have."""
+    return LAYOUTS[kind][0].get(layout) if kind in LAYOUTS and layout else None
+
+
+def layout_of(kind: Optional[str], pages: list[dict]) -> Optional[str]:
+    """Which version or layout of its kind a document is, by the pages themselves, however its
+    fields were read. The first of the first three pages that is the form by its own strict test,
+    either way up, says it; None where the kind has no layouts or no page shows one. A paper that
+    was only read as the kind on the caller's word (a look-alike, a page whose heading could not
+    be read) gets none: a code is given on what the page shows, never on what it was read as."""
+    if kind not in LAYOUTS:
+        return None
+    for page in pages[:3]:
+        if not page.get("lines"):
+            continue
+        for lines in (page["lines"], _upside_down([page])[0]["lines"]):
+            if _form_of(lines) != kind:
+                continue
+            try:
+                found = LAYOUTS[kind][1](headings.level(_of_a_form(lines)))  # the page's own print, as its reader is given it
+            except Exception:  # noqa: BLE001 - saying which layout a document is never fails a reading
+                found = None
+            return found if found in LAYOUTS[kind][0] else None
+    return None
+
+
+def _by_form(kind: str, pages: list[dict], looked: list[dict], turned: bool = False) -> tuple:
+    """A form's values as its reader takes them from the pages (None where it takes none), with the pages
+    as it read them (the way up, and which: an order slip's marks are looked for there). A reader takes the first
+    page it can follow, and its test of a page is looser than the one a page is named by, so that
+    a form with a line misread is still read. A file may hold another paper in front of the form
+    that the looser test takes (the receipt for a road tax before the disc itself): the pages the
+    form's own strict test names are read first, and the others only where those give nothing.
+    Either way up, starting with the way the form was known by (`turned`: upside down): a form
+    may be known one way up and read only the other."""
+    own = [page for page, seen in zip(pages, looked) if name_form([seen])[0] == kind]
+    for some in ([own] if own and len(own) < len(pages) else []) + [pages]:
+        ways = (_upside_down(some), some) if turned else (some, _upside_down(some))
+        for way in ways:
+            found = FORMS[kind](way)
+            if found:
+                return found, way
+    return None, pages
 
 
 def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict] = None,
@@ -908,27 +1408,27 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
     part of the answer."""
     if not any(t.strip() for t in texts):
         raise ApiError(422, "no_text", "no text was found in the document, so there is nothing to extract")
-    form = None
+    form, read_from = None, pages
     if wanted == "auto":
         # a form is taken for what it is only on its own strict test; its reader then takes the values,
         # and where the reader cannot follow the labels (glare, a shifted column, text without places)
         # the model does
         looked = look or pages
-        kind, turned = name_form(looked)
+        kind, turned = name_form(looked, texts)  # a heading on a page in front names it before a form behind
         if kind in FORMS:
-            # the way up the form was known by, then the other: a form may be known either way up and read only one
-            ways = (_upside_down(pages), pages) if turned else (pages, _upside_down(pages))
-            form = FORMS[kind](ways[0]) or FORMS[kind](ways[1])
+            form, read_from = _by_form(kind, pages, looked, turned)
         elif kind is None:
-            kind = _guess_pack(texts)
+            # an order list's heading names it as it does for identify, before the looser guess by words
+            heading = next((h for h in map(_titled, texts[:3]) if h), None)
+            kind = "order" if heading == "order" else _guess_pack(texts)
             # the words point at a form whose own test said the pages are not it; where no test could
             # look (no lines with their places at all), the words stand
-            if kind in FORMS and any(p.get("lines") for p in looked):
+            if kind in FORMS and kind not in MODEL_TOO and any(p.get("lines") for p in looked):
                 kind = "invoice"
     else:
         kind = wanted
         if wanted in FORMS:  # the caller says what it is: the reader takes it on its looser test, either way up
-            form = FORMS[wanted](pages) or FORMS[wanted](_upside_down(pages))
+            form, read_from = _by_form(wanted, pages, look or pages)
     if kind == "table":
         table = tables.parse(pages)
         if not table["rows"]:
@@ -940,6 +1440,14 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
              "repaired": 0, "method": "table"}
     elif kind in STATEMENT_TYPES:
         r = _statement(pages, texts, kind)
+    elif form is not None and kind == "order":
+        # an order slip read by position: its items and labelled values from the lines, and what a hand added to
+        # the paper (a stroke through a quantity, a tick at the end of a row) from the picture, as when the model reads it
+        bad_dates = []
+        fields = _clean(form["fields"], ORDER_SCHEMA, bad_dates)
+        _order_marks(fields, read_from, form.get("rows"))  # the pages the way up they were read: the rows' places are theirs
+        r = {"document_type": kind, "fields": fields, "checks": order_checks(fields) + form.get("checks", []), "attempts": 0, "bad_dates": bad_dates,
+             "truncated": False, "list_key": "items", "repaired": 0, "method": "labels", "dates": ()}
     elif form is not None:
         # a form this service knows: each value is taken from its place on the page, no model is asked
         bad_dates: list[str] = []
@@ -952,6 +1460,8 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         d = doctypes.DOCS[kind]
         r = _simple(kind, doctypes.prompt(kind), catalogue_schema(kind), lambda f: doctypes.run_checks(kind, f),
                     d["rows"][0] if d["rows"] else None, pages, texts)
+        for name in _borrowed(kind, r["fields"], "\n".join(texts)):
+            r["fields"][name] = None  # as where the paper prints nothing for it
     elif kind == "order":
         r = _order(pages, texts)
     elif kind == "payslip":
@@ -967,7 +1477,8 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         r = _sale(pages, texts, wanted)
     # rows read from the table by position are the printed text already; only the model's values are looked up
     missing, sources = ([], {}) if kind == "table" else ground(
-        r["fields"], r["list_key"], pages, check_rows=r.get("method") != "table", dates=r.get("dates", ()))
+        r["fields"], r["list_key"], pages, check_rows=r.get("method") != "table", dates=r.get("dates", ()),
+        placed=r.get("method") == "labels")
     if r.get("method") == "labels":
         missing = []  # each value was taken from a line of the page, or worked out from one (a date of birth)
     done = [c for c in r["checks"] if c["passed"] is not None]
@@ -980,7 +1491,9 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         if key in missing:
             level = "low"  # the model gave it, the text does not print it
         elif at is None:
-            level = "unverified"  # rewritten on purpose (a date, a currency code), so it was not looked up
+            # rewritten on purpose (a date, a currency code) and so not looked up; or a small number the model gave,
+            # which the page holds but not where it says what it is
+            level = "unverified"
         elif (at.get("confidence") is not None and at["confidence"] < 0.9) or \
                 (failed and isinstance(value, (int, float))):
             level = "medium"  # printed, but the reader was unsure of the line, or the sums do not work out

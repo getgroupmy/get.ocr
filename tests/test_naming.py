@@ -74,6 +74,12 @@ def test_a_bank_statement_is_a_banks_paper_of_an_account():
     assert named(cells(["ACME SUPPLIES SDN BHD", "STATEMENT OF ACCOUNT", "Balance B/F 500.00", "Total Due 135.54"])) is None
     assert named(cells(["NORTHWIND BANK BERHAD", "PENYATA AKAUN SEWA BELI", "Baki Awal 12,000.00", "Baki Akhir 11,500.00"])) is None
     assert named(cells(["NORTHWIND BANK BERHAD", "CREDIT CARD STATEMENT", "Opening Balance 100.00", "Closing Balance 200.00"])) is None
+    # a thing said in two languages is one mark, and the kind of account alone is none: every paper of a bank names it
+    assert named(cells(["NORTHWIND BANK BERHAD", "Jenis Akaun / Account Type : Akaun Simpanan / Savings Account",
+                        "We confirm that the account is in good standing."])) is None
+    assert named(cells(["NORTHWIND BANK BERHAD", "Savings Account / Current Account", "Cash 500.00"])) is None  # a deposit slip
+    assert named(cells(["NORTHWIND BANK BERHAD", "Akaun Semasa / Current Account 1640-1234",
+                        "Baki Akhir / Closing Balance 2,800.00"])) == "bank_statement"
 
 
 # --- a form named as the form it is, and nothing that merely mentions it --------------------------
@@ -145,6 +151,37 @@ def test_each_readers_own_test_of_a_page():
                                                                           "Kelas Lesen Memandu", "holds a valid driving licence"))
 
 
+def test_a_heading_one_word_of_which_is_another_word_is_another_papers_heading():
+    """A doctor's report is headed "Laporan Pemeriksaan Kesihatan" and a birth is registered by a "Perakuan
+    Pendaftaran Kelahiran": two words of three are a vehicle paper's, and the line is alike on the whole."""
+    from app import headings
+    report, card, today = (("laporan pemeriksaan kenderaan",), ("perakuan pendaftaran kenderaan",),
+                           ("sijil pemilikan kenderaan", "vehicle ownership certificate"))
+    others = {report: ("LAPORAN PEMERIKSAAN KESIHATAN", "LAPORAN PEMERIKSAAN PERUBATAN", "LAPORAN PEMERIKSAAN KEROSAKAN",
+                       "LAPORAN PEMERIKSAAN KEBAKARAN", "LAPORAN PEMERIKSAAN KESELAMATAN", "LAPORAN PEMERIKSAAN KEJURUTERAAN",
+                       "LAPORAN PEMBAIKAN KENDERAAN", "LAPORAN PEMERIKSAAN KEDI", "LAPORANPEMERIKSAANKESIHATAN"),
+              card: ("PERAKUAN PENDAFTARAN KELAHIRAN", "PERAKUAN PENDAFTARAN KEMATIAN", "PERAKUAN PENDAFTARAN KEDAI",
+                     "PERAKUAN PENDAFTARAN PENIAGA", "PERAKUAN PENDAFTARAN PERNIAGAAN"),
+              today: ("SIJIL PEMILIKAN KEDIAMAN", "SIJIL PEMILIKAN SAHAM", "Vehicle Membership Certificate",
+                      "Vehicle Ownership Transfer"),
+              licence.VOCATIONAL_TITLES: ("LESEN PROFESIONAL MALAYSIA", "MALAYSIAN EDUCATIONAL LICENCE"),
+              licence.DRIVING_TITLES: ("TRADING LICENCE", "DRIVING LESSONS", "LESEN MENJUAL")}
+    assert {t for titles, lines in others.items() for t in lines if headings.is_title(t, titles)} == set()
+    # the paper's own heading: misread, its words run together or pulled apart, an end cut off, a note after it
+    own = {report: ("LAPORAN PEMERIKSAAN KENDERAAN", "LAPORAN PEMERIKSAAN KENDERAAM", "LAP0RAN PEMERlKSAAN KENDERAAN",
+                    "LAPORAN PEMERIKSAAN KENDFRAAN", "LAPORANPEMERIKSAAN KENDERAAN", "LAPORAN PEMERIKSAAN KENDER AAN",
+                    "LAPORAN PEMERIKSAAN KENDER", "APORAN PEMERIKSAAN KENDERAAN", "LAPORAN PEMERIKSAAN KENDERAAN (VR1)"),
+           card: ("PERAKUAN PENDAFTARAN KENDERAAN", "PERAKUAN PENDAFTARAN KENDERA", "PERAKUAN PENDAFTARAN KENDERAAM"),
+           today: ("SIJIL PEMILIKAN KENDERAAN", "SIJIL PEMlLIKAN KENDERAAN", "SPEMILIKAN KENDERAAN", "SIJIL PEMILIKAN KENDERAAN (VOC)",
+                   "e-Vehicle Ownership Certificate", "Vehicle Ownership Certificate (VOC)", "Vehicle Ownership Certif"),
+           licence.VOCATIONAL_TITLES: ("LESEN VOKASIONAL MALAYSIA", "LESEN VOKASI0NAL MALAYSIA", "MALAYSIAN VOCATIONAL LICENSE"),
+           licence.DRIVING_TITLES: ("LESEN MEMANDU", "LESEN MEMAND", "DRIVING LICENSE", "DRlVING LICENCE", "LESEN MEMANDU MALAYSIA")}
+    assert {t for titles, lines in own.items() for t in lines if not headings.is_title(t, titles)} == set()
+    # a title given as its letters only is one word: the line's own words still have to be the title's
+    assert headings.is_title("LESEN KENDERAAN MOTOR (LKM)", ("lesenkenderaanmotor",))
+    assert not headings.is_title("PERAKUAN PENDAFTARAN KELAHIRAN", ("perakuanpendaftarankenderaan",))
+
+
 def test_a_disc_in_an_insurers_holder_and_the_licence_on_a_screen_are_road_tax():
     holder = ROAD_TAX + [_at("Northwind General Insurance Berhad", 200, 900), _at("INSURANCE PROGRAM", 200, 940)]
     assert named(holder) == "road_tax"  # the holder's print does not make the disc another paper
@@ -166,6 +203,37 @@ def test_an_endorsement_is_not_a_schedule():
     # a schedule that lists which endorsements apply, under a column headed with the word, stays a schedule
     listed = _schedule()[0]["lines"] + [_at("ENDORSEMENT", 60, 760), _at("89, 87 (AGREED VALUE)", 60, 790)]
     assert named(listed) == "motor_insurance"
+    # so does one that prints the endorsement's number as a label, with one to show or none: a label is no heading
+    for label in ("Policy/Endorsement No.", "Policy / Endorsement No", "Endorsement No.", "Endorsement No. / No. Endorsemen"):
+        relabelled = [dict(ln, text=label) if ln["text"] == "Policy No. / No. Polisi" else ln for ln in _schedule()[0]["lines"]]
+        assert named(relabelled) == "motor_insurance", label
+    assert named(_schedule()[0]["lines"] + [_at("Endorsement No.", 700, 60), _at("NIL", 1000, 60)]) == "motor_insurance"
+    # an endorsement headed with its number is one all the same
+    numbered = [dict(ln, text="ENDORSEMENT NO. 2") if ln["text"] == "MOTOR ENDORSEMENT SCHEDULE" else ln for ln in endorsement]
+    assert named(numbered) == "insurance_endorsement"
+
+
+def test_a_schedule_says_what_it_is_and_a_paper_that_quotes_a_policy_does_not():
+    """An insurer's debit note and receipt, a workshop's invoice, a letter about the no-claim
+    discount and a lender's statement all print a policy's number, its vehicle and its premium.
+    The schedule, the certificate and the cover note carry their own name as a title."""
+    schedule = _schedule()[0]["lines"]
+
+    def headed(title, *more):
+        return [dict(ln, text=title) if ln["text"].startswith("PRIVATE CAR SCHEDULE") else ln for ln in schedule] + list(more)
+    assert insurance.is_motor(schedule) and named(schedule) == "motor_insurance"
+    # the word policy alone names a long page of an insurer's about a vehicle ("PRIVATE CAR POLICY") ...
+    assert insurance.is_motor(headed("PRIVATE CAR POLICY"))
+    # ... unless the page is headed as another paper
+    for title in ("DEBIT NOTE", "OFFICIAL RECEIPT", "TAX INVOICE", "HIRE PURCHASE STATEMENT", "TO WHOM IT MAY CONCERN",
+                  "CONFIRMATION OF NO CLAIM DISCOUNT", "NOTA DEBIT", "RESIT RASMI"):
+        assert not insurance.is_motor(headed(title)), title
+    # a schedule is often a tax invoice as well, and says so beside its own name: the name stands
+    assert insurance.is_motor(schedule + [_at("TAX INVOICE", 1000, 40)])
+    # the name as a label names nothing: a debit note quotes "Cover Note No : ..."
+    assert not insurance.is_motor(headed("DEBIT NOTE", _at("Cover Note No : CN-2026-1", 60, 60)))
+    assert insurance.is_motor(headed("COVER NOTE / NOTA PERLINDUNGAN"))
+    assert insurance.is_motor(headed("MOTOR INSURANCE CONFIRMATION SLIP"))
 
 
 def test_the_first_page_that_says_what_it_is_names_a_file():
@@ -331,3 +399,22 @@ def test_old_lines_go_when_a_time_is_set_for_them(client, api_key, need_engine, 
     monkeypatch.setattr(get_settings(), "record_days", 30)
     service.housekeeping()
     assert client.get("/v1/documents?external_ref=aged", headers=api_key).json() == {"documents": []}
+
+
+def test_an_order_list_given_as_text_alone_is_read_as_an_order_by_its_heading(monkeypatch):
+    """Text without places (a vision model's): identify names it by its heading, and run(auto) reads it as that too."""
+    called = []
+    monkeypatch.setattr(extract, "_order", lambda pages, texts: called.append("order") or {
+        "document_type": "order", "fields": {"items": []}, "checks": [], "attempts": 1, "bad_dates": [], "truncated": False,
+        "list_key": "items", "repaired": 0})
+    monkeypatch.setattr(extract, "_sale", lambda *a, **k: called.append("sale") or 1 / 0)
+    for title in ("ORDER LIST", "KITCHEN COPY", "ORDER CHIT", "KOT", "CAPTAIN ORDER", "PESANAN DAPUR", "ORDER TICKET"):
+        text = title + "\nTable: 5\n2 NASI LEMAK\n1 TEH TARIK\nEND"
+        bare = [{"page": 1, "lines": [], "text": text}]
+        assert extract.identify(bare, [text]) == "order", title
+        called.clear()
+        extract.run(bare, [text], "auto")
+        assert called == ["order"], title
+    # the same words in a sentence, or under a heading of a bill with prices, name no order
+    assert extract._titled("Please send the kitchen copy of the order to the office before noon.") is None
+    assert extract._titled("KITCHEN COPY\nTable: 5\n2 NASI LEMAK 12.50") is None

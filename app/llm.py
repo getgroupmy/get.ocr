@@ -28,6 +28,21 @@ def use_model(name: Optional[str]) -> None:
 
 
 _lock = threading.Lock()  # one request at a time: a local model uses the whole machine
+# the moment (time.monotonic) by which this request's answers from the model must be in: None for no limit of its own
+_deadline = contextvars.ContextVar("extraction_deadline", default=None)
+
+
+def answer_by(moment: Optional[float]) -> None:
+    """Give the extraction calls of this request until `moment` (time.monotonic), the wait for another
+    request's turn at the model included. Past it the model is not asked, and one that is still writing
+    is given up: both end as `extraction_timeout`."""
+    _deadline.set(moment)
+
+
+def time_left() -> Optional[float]:
+    """The seconds this request's extraction calls still have; None where no moment was set."""
+    moment = _deadline.get()
+    return None if moment is None else moment - time.monotonic()
 _status: tuple[float, bool] = (0.0, False)
 
 
@@ -119,13 +134,24 @@ def chat_json(system: str, user: str, schema: dict) -> dict:
         body = {"model": current_model(), "messages": messages, "temperature": 0,
                 "response_format": {"type": "json_schema",
                                     "json_schema": {"name": "extraction", "schema": schema, "strict": True}}}
+    too_long = ApiError(504, "extraction_timeout", "the model took too long; try fewer pages or queue a job")
+    left = time_left()
+    # the model takes one request at a time: with a moment to answer by, the wait for its turn counts too
+    if left is not None and (left <= 0 or not _lock.acquire(timeout=left)):
+        raise too_long
+    if left is None:
+        _lock.acquire()
     try:
-        with _lock:
-            r = httpx.post(url, json=body, timeout=s.llm_timeout_seconds)
+        left = time_left()
+        if left is not None and left <= 0:
+            raise too_long
+        r = httpx.post(url, json=body, timeout=s.llm_timeout_seconds if left is None else min(s.llm_timeout_seconds, left))
     except httpx.TimeoutException as exc:
-        raise ApiError(504, "extraction_timeout", "the model took too long; try fewer pages or queue a job") from exc
+        raise too_long from exc
     except httpx.HTTPError as exc:
         raise ApiError(503, "extraction_unavailable", "the model server on this machine is not answering") from exc
+    finally:
+        _lock.release()
     if r.status_code == 404:
         raise ApiError(503, "extraction_unavailable", f"the model '{current_model()}' is not installed on the model server")
     if r.status_code >= 300:

@@ -14,7 +14,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, scripts, signatures, storage, vision, webhooks
+from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, orders, scripts, signatures, storage, vision, webhooks
 from .config import get_settings
 from .db import ApiClient, Correction, DocumentRecord, Job, Route, Seen, Usage, session_scope, utcnow
 from .documents import Document, parse_pages
@@ -71,6 +71,8 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
     started = time.monotonic()
     with Document(data) as doc:
         numbers = parse_pages(options.get("pages"), doc.page_count)
+        if options.get("first_pages") and not options.get("pages"):
+            numbers = numbers[:max_pages]  # a long file sent to be named: its first pages say what it is
         if len(numbers) > max_pages:
             raise ApiError(422, "too_many_pages",
                            f"{len(numbers)} pages asked for, the limit here is {max_pages}; "
@@ -128,6 +130,13 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                 if turned:  # the page lay on its side: positions are given on the page turned upright
                     page.image = upright
                     out.update(width=upright.shape[1], height=upright.shape[0], rotated=turned)
+                if options.get("extract") in ("order", "auto") and as_card is None and orders.is_slip(lines):
+                    # an order slip read by position, and only such a page: a row crossed off whole by a pen is read
+                    # again, and a row of the list holding print that nothing was read of is told to the slip's reader
+                    # (lost_rows), which fails a check for it. The text and lines of any other paper stay as read.
+                    lines, lost = lists.slip_rows(page.image, lines)
+                    if lost:
+                        out["lost_rows"] = lost
                 conf = round(sum(ln["confidence"] for ln in lines) / len(lines), 4) if lines else None
                 out.update(source="ocr", text=engine.layout_text(lines), confidence=conf,
                            quality=engine.quality(page.image))
@@ -148,9 +157,11 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                 scale = page.width / image.shape[1]  # a text page is measured in points, its picture in pixels
                 out["codes"] = [{**c, "box": [[round(x * scale, 1), round(y * scale, 1)] for x, y in c["box"]]}
                                 for c in codes.find(image)]
-            if page.image is not None and options.get("extract") in ("order", "auto") and any(
-                    ln.get("struck") or ln["text"][:1].isdigit() for ln in lines):
-                out["list_marks"] = lists.brackets(page.image, lines)  # for an order list: which rows are ticked
+            if page.image is not None and any(ln.get("struck") or ln["text"][:1].isdigit() for ln in lines) and (
+                    options.get("extract") == "order" or (options.get("extract") == "auto" and extract.may_be_order(out["text"]))):
+                # for an order list: which rows are ticked, in a typed [ ] or a drawn square at the row's end. Only a
+                # page that may be one is looked at: the search is of no use to any other paper
+                out["list_marks"] = lists.brackets(page.image, lines) + lists.boxes(page.image, lines)
             if (options.get("marks") or options.get("preview")) and not office:
                 image = page.image if page.image is not None else doc.page(n, use_text_layer=False).image
                 scale = out["width"] / image.shape[1]
@@ -159,7 +170,7 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                     return [[round(x * scale, 1), round(y * scale, 1)] for x, y in box]
                 if options.get("marks"):
                     seen_lines = lines if page.image is not None else []  # a text page's lines are in points, not pixels
-                    out["checkboxes"] = [{**c, "box": to_page(c["box"])} for c in
+                    out["checkboxes"] = [{**{k: v for k, v in c.items() if k != "row"}, "box": to_page(c["box"])} for c in
                                          marks.checkboxes(image, seen_lines) + lists.brackets(image, seen_lines)] \
                         if page.image is not None else []
                     out["stamps"] = [{**st, "box": to_page(st["box"])} for st in marks.stamps(image)]
@@ -175,11 +186,15 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
             pages.append(out)
         named = None if glm and options.get("task") in ("table", "formula", "seal", "chart") else extract.identify(
             seen, [engine.layout_columns(p["lines"]) if p["lines"] else p["text"] for p in seen])
+        layout = extract.layout_of(named, seen)
         return {
             **({"naming_pages": seen} if options.get("naming_pages") else {}),  # for extract_fields only, which takes it out
             # what kind of document this is, worked out from the reading itself (None: not recognised)
             "document_type": named,
             "document_label": extract.label(named),
+            # which version or layout of that kind, where the page shows it (None: it does not, or the kind has one only)
+            "document_layout": layout,
+            "document_layout_label": extract.layout_label(named, layout),
             "engine": vision.model(reader) if glm else engine.NAME + "+" + (jawi.NAME if script == "jawi" else "scripts" if script == "detect" else scripts.name(script)) if script
             else engine.NAME,
             "kind": doc.kind,
@@ -216,7 +231,9 @@ def table_grids(data: bytes, options: dict, max_pages: int) -> dict:
             raise ApiError(422, "no_table", "no table was found on the page(s)")
         first = found[0]
         named = extract.identify(seen, [engine.layout_columns(p["lines"]) for p in seen])
+        layout = extract.layout_of(named, seen)
         return {"document_type": "table_grid", "identified_type": named, "document_label": extract.label(named),
+                "document_layout": layout, "document_layout_label": extract.layout_label(named, layout),
                 "fields": {"html": first["html"], "merged_cells": first["merged_cells"], "cells": first["cells"],
                            "other_tables": found[1:], "grid": [{f"c{i + 1}": v for i, v in enumerate(row)} for row in first["grid"]]},
                 "checks": [], "checks_passed": None, "not_found_in_text": [], "unreadable_dates": [], "sources": {},
@@ -271,6 +288,85 @@ def extract_fields(data: bytes, options: dict, max_pages: int) -> dict:
     return out
 
 
+WANTS = ("identify", "read", "extract")
+# what an extraction part of an answer keeps of extract.run's result; its document_type is given as `read_as`
+_PART = ("fields", "checks", "checks_passed", "not_found_in_text", "unreadable_dates", "sources", "evidence",
+         "balance_columns_swapped", "truncated", "model", "model_calls", "read_by")
+
+
+def clean_want(values: list, sent: bool) -> tuple:
+    """What a caller wants of POST /v1/analyse, in the order of WANTS. What the document is is always
+    said; with nothing asked for, its fields are read too."""
+    if not sent:
+        return ("identify", "extract")
+    unknown = [v for v in values if v not in WANTS]
+    if unknown or not values:
+        raise ApiError(422, "bad_want", "want takes one or more of: " + ", ".join(WANTS))
+    return tuple(w for w in WANTS if w == "identify" or w in values)
+
+
+def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
+    """One reading of a file that says what the document is, whether it is what the caller expects,
+    and, as asked for, its text and its fields. `asked`: `want` (see clean_want), `expect` (the
+    kinds the document should be, or None) and `answer_by` (the moment, time.monotonic, by which
+    the model's part must be in, or None).
+
+    What the document is (`identify`) is worked out from the pages before any field is read and
+    is the same whatever else is asked for, with the model there or not. The fields are read only
+    where the document was not found to be something else than expected, and a part that cannot
+    be had (nothing to read, the model down or too slow) is said in its place: it never loses the
+    rest of the answer."""
+    from . import llm
+    started = time.monotonic()
+    want, expected = asked["want"], asked.get("expect")
+    extracting = "extract" in want
+    # read as a file sent for extraction is: every line with its place, the codes, an order list's ticks
+    ocr = recognise(data, {**options, "detail": "lines", "codes": options.get("codes") or "some", "naming_pages": True,
+                           "first_pages": True, "extract": "auto" if extracting else None, "hint": None}, max_pages)
+    look = ocr.pop("naming_pages")  # the pages as they are looked at to name the document (see extract_fields)
+    named = extract.describe(look, [engine.layout_columns(p["lines"]) if p["lines"] else p["text"] for p in look], expected)
+    out: dict = {"want": list(want), "identify": named}
+    if extracting and named["matches_expected"] is False:
+        # the document says it is something else: its fields are not read as the expected kind's
+        out["extract"] = {"status": "skipped", "reason": "not_expected"}
+    elif extracting:
+        texts = [engine.layout_columns(p["lines"]) if p["lines"] else p["text"] for p in ocr["pages"]]
+        # nothing expected: as POST /v1/extract reads a file it is told nothing about. One kind expected: as
+        # that kind. Several: as the one the document was found to be, else the one a reader or the words pick
+        kind = "auto" if not expected else expected[0] if len(expected) == 1 else \
+            named["type"] if named["matches_expected"] else extract.choose(expected, look, texts)
+        if kind is None:
+            out["extract"] = {"status": "skipped", "reason": "cannot_tell_which"}
+        else:
+            llm.answer_by(asked.get("answer_by"))
+            try:
+                got = extract.run(ocr["pages"], texts, kind, None, look)
+                out["extract"] = {"status": "done", "read_as": got["document_type"], **{k: got[k] for k in _PART}}
+            except ApiError as exc:
+                out["extract"] = {"status": "failed", "error": exc.code, "message": exc.message,
+                                  "retryable": exc.status >= 500}  # a later try may find the model there
+            except Exception as exc:  # noqa: BLE001 - a reader that broke on a page does not lose what the page is
+                log.warning("the fields of a document could not be read: %s", type(exc).__name__)  # never its text
+                out["extract"] = {"status": "failed", "error": "extraction_failed", "retryable": False,
+                                  "message": "the fields of the document could not be read"}
+            finally:
+                llm.answer_by(None)
+    if "read" in want:
+        # the pages as POST /v1/ocr gives them: with their lines unless only text was asked for, and with
+        # their codes only where codes were asked for
+        drop = {"list_marks", "lost_rows"} | ({"lines"} if options.get("detail") == "text" else set()) | \
+            (set() if options.get("codes") else {"codes"})
+        out["read"] = {"text": ocr["text"], "pages": [{k: v for k, v in p.items() if k not in drop} for p in ocr["pages"]]}
+    out.update(engine=ocr["engine"], kind=ocr["kind"], file=ocr["file"], page_count=ocr["page_count"],
+               pages_read=len(ocr["pages"]),
+               pages=[{k: p.get(k) for k in ("page", "width", "height", "source", "confidence", "quality", "rotated",
+                                             "checkboxes", "stamps", "signatures") if k in p} for p in ocr["pages"]])
+    out["codes"] = [{"page": p["page"], **c} for p in ocr["pages"] for c in p.get("codes") or []]
+    out["einvoice"] = codes.einvoice(out["codes"])
+    out["duration_ms"] = int((time.monotonic() - started) * 1000)
+    return out
+
+
 # values of `document_type` that are no kind of document: the `type` values that say how to read one, and
 # "other", which the sales reader answers for a paper that is none of the sales kinds
 NOT_A_KIND = ("custom", "table", "table_grid", "other")
@@ -282,14 +378,21 @@ def name_document(doc: dict, pages: list, texts: list, identified=_UNSET) -> dic
     fields were read as. The document's name is the form the pages show it to be; else the kind
     its fields were read as; else the kind its heading names. Where the name is not
     `document_type` (a type that is a way of reading, a form read as something else, an extraction
-    that failed), it is given as `identified_type`; `document_label` says it as people do."""
+    that failed), it is given as `identified_type`; `document_label` says it as people do.
+
+    `document_layout` says which version or layout of the named kind the document is, where the
+    pages themselves show it (extract.layout_of); `document_layout_label` says it as people do."""
     read_as = doc.get("document_type")
     read_as = None if read_as in NOT_A_KIND else read_as
-    form, _ = extract.name_form(pages)  # a form is what it is, whatever it was read as
+    # a form is what it is, whatever it was read as, unless a page in front of it names itself by its heading
+    form, _ = extract.name_form(pages, texts)
     kind = form or read_as or (extract.identify(pages, texts) if identified is _UNSET else identified)
     if kind != doc.get("document_type"):
         doc["identified_type"] = kind
     doc["document_label"] = extract.label(kind)
+    layout = extract.layout_of(kind, pages)
+    doc["document_layout"] = layout
+    doc["document_layout_label"] = extract.layout_label(kind, layout)
     return doc
 
 
@@ -313,9 +416,10 @@ def _fingerprint(doc: dict) -> Optional[str]:
     return crypto.sha256_hex("|".join(parts))
 
 
-def note_duplicates(db: Session, client_id: str, data: bytes, result: dict) -> None:
+def note_duplicates(db: Session, client_id: str, data: bytes, result: dict, remember: bool = True) -> None:
     """Add to the answer whether this client has sent the same file, or the same
-    document in another file, before. Only hashes are remembered."""
+    document in another file, before. Only hashes are remembered; with `remember` off this
+    sending is not (a file whose reading failed is sent again, and is then no duplicate)."""
     days = get_settings().duplicate_days
     if days <= 0:
         return
@@ -325,7 +429,7 @@ def note_duplicates(db: Session, client_id: str, data: bytes, result: dict) -> N
             return None
         first = db.scalar(select(Seen.at).where(Seen.client_id == client_id, Seen.kind == kind, Seen.digest == digest)
                           .order_by(Seen.at).limit(1))
-        if first is None:
+        if first is None and remember:
             db.add(Seen(client_id=client_id, kind=kind, digest=digest))
         return first.isoformat() + "Z" if first else None
 

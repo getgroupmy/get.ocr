@@ -263,17 +263,19 @@ def qr_page(text: str, lines: list[str]) -> bytes:
     return buf.getvalue()
 
 
-def order_slip(struck=(0, 2), ticked=(3,), pen=(170, 70, 30)):
+def order_slip(struck=(0, 2), ticked=(3,), pen=(170, 70, 30), quantities="11112", whole=(), names=None, whole_dy=-12):
     """A kitchen order slip as a photo would show it: each quantity stands alone in front of its
-    item, a blue pen stroke crosses some, and a [ ] ends every row. Returns the PNG bytes."""
+    item, a blue pen stroke crosses some, and a [ ] ends every row. `quantities`: one digit for each of the five
+    rows; `whole`: the rows a pen line crosses off whole, quantity and name, `whole_dy` from the foot of the letters;
+    `names`: five other names. Returns the PNG bytes."""
     import cv2
     import numpy as np
     img = np.full((760, 900, 3), 245, np.uint8)
     font, ink = cv2.FONT_HERSHEY_DUPLEX, (40, 45, 60)
     for y, text in ((70, "** Order List **"), (120, "Table No: 2A"), (170, "Date : 25/11/2026 8:19 PM")):
         cv2.putText(img, text, (60, y), font, 1.0, ink, 2, cv2.LINE_AA)
-    items = [("1", "Stir-Fried Vege Sawi"), ("1", "Vegetarian Fried Rice"), ("1", "Quarter Roasted Chicken"),
-             ("1", "Siu Mai King"), ("2", "Filtered Water")]
+    items = list(zip(quantities, names or ("Stir-Fried Vege Sawi", "Vegetarian Fried Rice", "Quarter Roasted Chicken", "Siu Mai King",
+                                           "Filtered Water")))
     for n, (qty, name) in enumerate(items):
         y = 260 + 60 * n
         cv2.putText(img, qty, (62, y), font, 1.0, ink, 2, cv2.LINE_AA)
@@ -282,8 +284,65 @@ def order_slip(struck=(0, 2), ticked=(3,), pen=(170, 70, 30)):
         cv2.putText(img, "]", (830, y), font, 1.0, ink, 2, cv2.LINE_AA)
         if n in struck:
             cv2.line(img, (30, y + 22), (105, y - 40), pen, 4, cv2.LINE_AA)  # a blue pen, unless told otherwise
+        if n in whole:
+            cv2.line(img, (42, y + whole_dy), (662, y + whole_dy), pen, 3, cv2.LINE_AA)
         if n in ticked:
             cv2.line(img, (785, y - 12), (797, y), pen, 4, cv2.LINE_AA)
             cv2.line(img, (797, y), (820, y - 28), pen, 4, cv2.LINE_AA)
     cv2.putText(img, "END", (380, 600), font, 1.0, ink, 2, cv2.LINE_AA)
     return cv2.imencode(".png", img)[1].tobytes()
+
+
+ORDER_CHECK = [(1, "KAILAN GORENG (BAWANG PUTIH)", None), (1, "MEE KANTONIS", "<AYAM SAHAJA>"), (2, "NASI LEMAK AYAM KARI", "<TANPA SAMBAL>"),
+               (1, "AIR MINERAL BOTOL", None), (1, "TEH LEMON MADU PANAS", None)]
+
+
+def order_check(ticked: dict = None, pen=(170, 70, 30), lean: float = 0.0, rows: list = None) -> Image.Image:
+    """A made-up order check as a restaurant lays it on the table: a quantity and an item on each row, what was
+    asked of an item in angle brackets under it, and a small square at the end of each row for the waiter to
+    tick. `ticked`: for the rows that a hand marked, how ("tick": a tick that runs out over the square's edge,
+    "under": a large one that begins left of the square, turns under it and cuts its corners, "touch": one drawn
+    beside the square that only touches its outline, "cross": a cross kept inside it, "scribble"), in a pen of
+    colour `pen` (blue, green, red parts). `rows`: other items than ORDER_CHECK's."""
+    im = Image.new("RGB", (900, 1100), (236, 236, 232))
+    d = ImageDraw.Draw(im)
+    ink = (38, 38, 44)
+    for y, text, size, x in ((60, "KEDAI MAKAN SERI WANGI SDN BHD (123456-X)", 26, 450), (100, "(#990011)", 28, 450), (140, "Order Check", 40, 450),
+                             (196, "Store :SERI WANGI BANGSAR", 28, 450)):
+        d.text((x, y), text, fill=ink, font=_font(size), anchor="ma")
+    for xy, text in (((80, 260), "By :  AINA BINTI OMAR"), ((80, 310), "Order Time :19:57:32"), ((520, 310), "Date :29/11/2026"),
+                     ((80, 360), "Table # 13C"), ((620, 360), "Guest # 2"), ((70, 430), "Qty"), ((150, 430), "Item")):
+        d.text(xy, text, fill=ink, font=_font(30))
+    d.line((60, 474, 840, 474), fill=(120, 120, 120), width=1)
+    y = 500
+    for n, (quantity, name, asked) in enumerate(rows or ORDER_CHECK):
+        d.text((92, y), str(quantity), fill=ink, font=_font(32))
+        d.text((150, y), name, fill=ink, font=_font(32))
+        box = (780, y + 2, 814, y + 38)
+        d.rectangle(box, outline=ink, width=3)
+        how = (ticked or {}).get(n)
+        colour = tuple(pen[::-1])  # given as blue, green, red; drawn as red, green, blue
+        if how == "tick":
+            d.line((box[0] + 5, box[1] + 18, box[0] + 14, box[1] + 30), fill=colour, width=5)
+            d.line((box[0] + 14, box[1] + 30, box[2] + 22, box[1] - 16), fill=colour, width=5)  # out over the corner
+        elif how == "under":
+            d.line((box[0] - 12, box[1] + 16, box[0] + 15, box[3] + 8), fill=colour, width=4)
+            d.line((box[0] + 15, box[3] + 8, box[2] + 28, box[1] - 28), fill=colour, width=4)
+        elif how == "touch":
+            d.line((box[2] + 1, box[1] + 20, box[2] + 10, box[3] - 2), fill=colour, width=4)
+            d.line((box[2] + 10, box[3] - 2, box[2] + 30, box[1] - 10), fill=colour, width=4)
+        elif how == "cross":
+            d.line((box[0] + 7, box[1] + 7, box[2] - 7, box[3] - 7), fill=colour, width=4)
+            d.line((box[0] + 7, box[3] - 7, box[2] - 7, box[1] + 7), fill=colour, width=4)
+        elif how == "scribble":
+            for k in range(4):
+                d.line((box[0] - 6, box[1] + 6 + 8 * k, box[2] + 8, box[1] + 2 + 8 * k), fill=colour, width=3)
+        y += 54
+        if asked:
+            d.text((150, y - 6), asked, fill=ink, font=_font(30))
+            y += 46
+        y += 16
+    d.line((60, y, 840, y), fill=(120, 120, 120), width=1)
+    d.text((80, y + 30), "7:58:16PM", fill=ink, font=_font(26))
+    return im.rotate(lean, resample=Image.BICUBIC, fillcolor=(196, 188, 176)) if lean else im
+

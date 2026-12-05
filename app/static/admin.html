@@ -560,7 +560,8 @@ $("#try-form").addEventListener("submit", async (ev) => {
   try {
     const r = await api("/try", { method: "POST", body: fd });
     $("#try-out").hidden = false;
-    const namedAs = (d) => d.document_label || "not recognised";  // a file read as several documents names each one, not the file
+    // a file read as several documents names each one, not the file; a kind that comes in more than one layout says which
+    const namedAs = (d) => (d.document_label || "not recognised") + (d.document_layout_label ? ": " + d.document_layout_label : "");
     $("#try-meta").textContent = (r.documents ? "Identified as: " + r.documents.map(namedAs).join(", ") + " · "
       : task && !r.document_label ? "" : "Identified as: " + namedAs(r) + " · ")  // a table, stamp or chart reading is not named
       + r.pages.length + " of " + r.page_count + " page(s) in " + (r.duration_ms / 1000).toFixed(2) + " s";

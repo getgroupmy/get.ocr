@@ -8,6 +8,9 @@
         ...  # have a person look
     job = ocr.queue("statement.pdf", type="bank_statement", external_ref="acc-42")
     result = ocr.wait(job["id"])
+    slot = ocr.analyse("licence.jpg", expect=["driving_licence"])  # what it is, whether it is that, and its fields
+    if slot["identify"]["matches_expected"] is False:
+        ...  # it says it is another paper: slot["identify"]["label"]
 
 Call it from your server only: the key must never be in a mobile or web app."""
 from __future__ import annotations
@@ -53,6 +56,13 @@ class GetOcr:
     def extract(self, file: str, type: str = "auto", **options) -> dict:  # noqa: A002
         """The fields of a document. Options: fields (for type='custom'), split, pages, engine, include_text."""
         return self._send("/v1/extract", file, {"type": type, **options})
+
+    def analyse(self, file: str, expect: Optional[list] = None, want: Optional[list] = None, **options) -> dict:
+        """What a document is, whether it is one of the kinds expected, and its fields, in one call.
+        `identify.matches_expected` is True, False (its first page says it is another paper: its fields
+        are not read) or None (it does not settle what it is: not confirmed, and read on your word). `extract`
+        has a `status`: done, skipped or failed (with `retryable`). want: identify, read, extract."""
+        return self._send("/v1/analyse", file, {"expect": expect or None, "want": want or None, **options})
 
     def queue(self, file: str, type: Optional[str] = None, external_ref: Optional[str] = None, **options) -> dict:  # noqa: A002
         """Queue a long document. The result comes by webhook, or with wait()."""
