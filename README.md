@@ -1153,6 +1153,54 @@ reading keeps working, and so do a table and the forms read by position (an iden
 licence, a road tax disc, a vehicle certificate, a permit, an inspection report, a motor insurance
 schedule), which ask no model.
 
+**Which forms the model reads.** The model is a fallback only. A form kind (`mykad`, a licence, a
+road tax disc, a vehicle certificate, a permit, an inspection report, an insurance schedule, an
+order slip) is read by position: the answer then says `"read_by": "labels"` and `"model_calls": 0`,
+and no model was asked. Only where the position reader could not follow the page (glare, a shifted
+column, text without places) does the model read it: `"read_by": "model"` with `model_calls` of 1
+or more. `timings.model_ms` (below) is then the time it took.
+
+**`model=never`.** Send `model=never` (a form field, or `"model": "never"` in JSON; the default is
+`auto`) to keep the model out of the call altogether. A form is still read by position. A document
+that only the model could read is refused with 422 `needs_model` ("this document could not be read
+by position; send it again without model=never to let the model read it"), at once for a `type` the
+model always reads (`invoice`, `driver_card` ...) and before any wait for the model's turn otherwise.
+`/v1/analyse` takes it too and then gives `extract: {"status": "failed", "error": "needs_model",
+"retryable": false}`, with `identify` whole. `/v1/jobs` takes it as `/v1/extract` does (the job then
+fails with `needs_model`); with `split=true` each document that needed the model carries the error
+on its own, as any document of the file that could not be read does. Any other value is refused
+with 422 `bad_request`, and so is `model=never` with `engine=glm` or `vision`, which read the page
+with a vision model.
+
+**`timings`.** Every answer of `/v1/extract` and `/v1/analyse` says how long each step took, in
+whole milliseconds:
+
+```json
+"timings": {"picture_ms": 2310, "fields_ms": 41, "model_ms": 0, "total_ms": 2366}
+```
+
+| Key | What it measures |
+|---|---|
+| `picture_ms` | Reading the picture or PDF: finding and reading the lines, the codes, and the guards on them |
+| `fields_ms` | Turning the lines into fields (the reader by position, and the model where it was asked), whole |
+| `model_ms` | The part of `fields_ms` spent with the language model, the wait for its turn (another request using it) included. 0 when `read_by` is `labels` |
+| `total_ms` | The whole call on the server, the same as `duration_ms` |
+
+`picture_ms + fields_ms` is at most `total_ms`; the rest is naming the document and putting the
+answer together. A file of several documents (`split=true`) has one `timings` for the whole call.
+In `/v1/analyse` it stands at the top level, next to `duration_ms`.
+
+**A slow reading leaves one line in the log.** A sync `/v1/extract` or `/v1/analyse` that takes
+longer than `OCR_SLOW_READ_SECONDS` (default 8; 0 turns it off) logs one warning:
+
+```
+slow read: route=/v1/extract type=mykad read_as=mykad read_by=model model_calls=1 pages=1 timings={'picture_ms': 2310, 'fields_ms': 6120, 'model_ms': 6090, 'total_ms': 8480}
+```
+
+It names the call, the type asked for (`expect` for `/v1/analyse`), what the document was read as
+and how, its model calls, its pages and its timings: never any text, field value, file name or
+`external_ref`.
+
 ### One call: what a document is, whether it is the one asked for, and what it says
 
 For a slot in an app that takes one kind of paper ("your vehicle's grant"), `POST /v1/analyse`
@@ -1182,7 +1230,9 @@ curl -s -X POST $BASE/v1/analyse -H "X-API-Key: $KEY" -F file=@grant.jpg -F expe
   },
   "engine": "pp-ocr", "kind": "image", "page_count": 1, "pages_read": 1,
   "pages": [{"page": 1, "width": 1100, "height": 1400, "source": "ocr", "confidence": 0.9902}],
-  "codes": [], "einvoice": null, "duration_ms": 3736, "duplicate_file_first_seen": null
+  "codes": [], "einvoice": null, "duration_ms": 3736,
+  "timings": {"picture_ms": 3650, "fields_ms": 38, "model_ms": 0, "total_ms": 3736},
+  "duplicate_file_first_seen": null
 }
 ```
 
@@ -1264,7 +1314,7 @@ what became of them:
 |---|---|---|
 | `done` | `read_as`, `read_by`, `fields`, `checks`, `checks_passed`, `not_found_in_text`, `evidence`, `sources`, `model_calls` and the rest, as `/v1/extract` gives them | The fields were read. `read_as` is the kind they were read as; only `identify` says what the document is |
 | `skipped` | `reason`: `not_expected` or `cannot_tell_which` | The document says it is another kind than expected; or several kinds were expected and nothing shows which this is |
-| `failed` | `error`, `message`, `retryable` | Nothing to read (`no_text`), or the model was down, busy or too slow. `retryable` true: the same request may work later |
+| `failed` | `error`, `message`, `retryable` | Nothing to read (`no_text`), the model was down, busy or too slow, or the document needed the model and `model=never` was sent (`needs_model`). `retryable` true: the same request may work later |
 
 With nothing expected the file is read as `/v1/extract` reads one with `type=auto`. With one kind
 expected it is read as that kind. With several it is read as the one it was found to be; else as
@@ -1355,6 +1405,7 @@ Every error is `{"error": "<code>", "message": "<text>"}`.
 | 422 | `bad_expect`, `bad_want` | `/v1/analyse`: `expect` names something that is no kind in `GET /v1/types` (or more than 10 kinds), or `want` holds something other than `identify`, `read`, `extract` |
 | 429 | `queue_full` | Too many jobs waiting |
 | 422 | `bad_type`, `no_text` | Unknown `type`, or a document with no readable text to extract from |
+| 422 | `needs_model` | `model=never` was sent and the document could not be read by position |
 | 502, 504 | `extraction_failed`, `extraction_timeout` | The model gave no usable answer, or took too long |
 | 503 | `engine_unavailable` | The OCR engine did not load on the server |
 | 503 | `extraction_unavailable` | The model server is not running, or the model is not installed |

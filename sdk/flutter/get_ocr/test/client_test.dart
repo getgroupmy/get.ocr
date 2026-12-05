@@ -40,6 +40,7 @@ Map<String, dynamic> answer({
           },
       'engine': 'pp-ocr', 'kind': 'image', 'page_count': 1, 'pages_read': 1, 'pages': [], 'codes': [],
       'duplicate_file_first_seen': null, 'duration_ms': 812, 'einvoice': null,
+      'timings': {'picture_ms': 640, 'fields_ms': 150, 'model_ms': 0, 'total_ms': 812},
     };
 
 AnalyseResult parsed(Map<String, dynamic> j) => AnalyseResult.fromJson(jsonDecode(jsonEncode(j)) as Map<String, dynamic>);
@@ -59,6 +60,11 @@ void main() {
       expect(req.files.single.filename, 'grant.jpg');
       expect(req.headers['Authorization'], 'Bearer user-session');
       expect(req.headers.keys.map((k) => k.toLowerCase()), isNot(contains('x-api-key')));
+    });
+
+    test('model sent when given', () {
+      final req = buildAnalyseRequest(endpoint, [1], filename: 'a.jpg', expect: ['mykad'], model: 'never');
+      expect(req.fields, {'expect': 'mykad', 'model': 'never'});
     });
 
     test('expect and want left out when not given', () {
@@ -96,9 +102,10 @@ void main() {
     test('bytes need a filename; something else is refused', () async {
       final client = GetOcrClient(endpoint, client: MockClient((req) async {
         expect(latin1.decode(req.bodyBytes), contains('name="want"\r\n\r\nidentify\r\n'));
+        expect(latin1.decode(req.bodyBytes), contains('name="model"\r\n\r\nnever\r\n'));
         return http.Response(jsonEncode(answer(extract: null)..remove('extract')), 200);
       }));
-      final r = await client.analyseBytes(Uint8List.fromList([1, 2]), filename: 'x.pdf', want: ['identify']);
+      final r = await client.analyseBytes(Uint8List.fromList([1, 2]), filename: 'x.pdf', want: ['identify'], model: 'never');
       expect(r.extract, isNull);
       expect(() => client.analyse([1, 2]), throwsArgumentError);
       expect(() => client.analyse('a path'), throwsArgumentError);
@@ -158,6 +165,9 @@ void main() {
       expect(r.raw['einvoice'], isNull);
       expect(r.raw.containsKey('einvoice'), isTrue);
       expect((r.pageCount, r.pagesRead, r.durationMs), (1, 1, 812));
+      final t = r.timings!;
+      expect((t.pictureMs, t.fieldsMs, t.modelMs, t.totalMs), (640, 150, 0, 812));
+      expect(parsed(answer()..remove('timings')).timings, isNull);
       final x = r.extract as ExtractDone;
       expect(x.readAs, 'driving_licence');
       expect(x.readBy, 'positions');
@@ -173,6 +183,8 @@ void main() {
       expect((parsed(answer(extract: {'status': 'skipped', 'reason': 'not_expected'})).extract as ExtractSkipped).reason, 'not_expected');
       final f = parsed(answer(extract: failedBusy)).extract as ExtractFailed;
       expect((f.error, f.message, f.retryable), ('extraction_unavailable', 'model busy', true));
+      final never = parsed(answer(extract: {'status': 'failed', 'error': 'needs_model', 'message': 'm', 'retryable': false}));
+      expect(((never.extract as ExtractFailed).error, verdict(never)), ('needs_model', OcrVerdict.notConfirmed));
       final u = parsed(answer(extract: {'status': 'later', 'x': 1})).extract;
       expect(u, isA<ExtractUnknown>());
       expect(u!.raw['x'], 1);

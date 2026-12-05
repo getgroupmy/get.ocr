@@ -29,14 +29,15 @@ class GetOcrException implements Exception {
   String toString() => 'GetOcrException($status $code: $message)';
 }
 
-/// The multipart request for [endpoint]: `file`, and `expect` and `want` as
-/// comma-separated lists when given.
+/// The multipart request for [endpoint]: `file`, `expect` and `want` as
+/// comma-separated lists when given, and `model` when given.
 http.MultipartRequest buildAnalyseRequest(
   Uri endpoint,
   List<int> bytes, {
   required String filename,
   List<String>? expect,
   List<String>? want,
+  String? model,
   Map<String, String> headers = const {},
 }) {
   final req = http.MultipartRequest('POST', endpoint)
@@ -44,6 +45,7 @@ http.MultipartRequest buildAnalyseRequest(
     ..files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename));
   if (expect != null && expect.isNotEmpty) req.fields['expect'] = expect.join(',');
   if (want != null && want.isNotEmpty) req.fields['want'] = want.join(',');
+  if (model != null && model.isNotEmpty) req.fields['model'] = model;
   return req;
 }
 
@@ -102,8 +104,12 @@ class GetOcrClient {
 
   /// Sends [file] (an [OcrCapture], or bytes with [filename]) and returns
   /// get.ocr's answer. [expect] defaults to the capture's kind; [want] to
-  /// get.ocr's default (identify and extract).
-  Future<AnalyseResult> analyse(Object file, {String? filename, List<String>? expect, List<String>? want}) async {
+  /// get.ocr's default (identify and extract). [model]: `'never'` keeps
+  /// get.ocr's language model out of this call: a form is still read by
+  /// position, and a paper only the model could read comes back as
+  /// [ExtractFailed] with error `needs_model`. Left out: `'auto'`.
+  Future<AnalyseResult> analyse(Object file,
+      {String? filename, List<String>? expect, List<String>? want, String? model}) async {
     final List<int> bytes;
     if (file is OcrCapture) {
       bytes = file.jpeg;
@@ -115,7 +121,7 @@ class GetOcrClient {
       throw ArgumentError.value(file, 'file', 'an OcrCapture or the bytes of a picture');
     }
     if (filename == null) throw ArgumentError.notNull('filename');
-    final req = buildAnalyseRequest(endpoint, bytes, filename: filename, expect: expect, want: want, headers: headers);
+    final req = buildAnalyseRequest(endpoint, bytes, filename: filename, expect: expect, want: want, model: model, headers: headers);
     final http.Response res;
     try {
       res = await (() async => http.Response.fromStream(await _client.send(req)))().timeout(timeout);
@@ -130,8 +136,9 @@ class GetOcrClient {
   }
 
   /// Sends bytes of a picture or PDF; a shorthand for [analyse].
-  Future<AnalyseResult> analyseBytes(Uint8List bytes, {required String filename, List<String>? expect, List<String>? want}) =>
-      analyse(bytes, filename: filename, expect: expect, want: want);
+  Future<AnalyseResult> analyseBytes(Uint8List bytes,
+          {required String filename, List<String>? expect, List<String>? want, String? model}) =>
+      analyse(bytes, filename: filename, expect: expect, want: want, model: model);
 
   /// Closes the HTTP client this made itself (not one passed in).
   void close() {

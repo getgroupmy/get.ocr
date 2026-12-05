@@ -77,6 +77,8 @@ def model_ms() -> int:
     """The milliseconds this request has spent with the model since start_timing (0 if it was not called)."""
     spent = _spent.get()
     return int(spent[0] * 1000) if spent else 0
+
+
 _status: tuple[float, bool] = (0.0, False)
 
 
