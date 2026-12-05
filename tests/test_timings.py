@@ -140,8 +140,12 @@ def test_model_never_is_checked_before_the_wait_for_the_models_turn(monkeypatch)
         assert llm._lock.acquire(timeout=1)  # another request has the model: a forbidden call does not wait for it
         try:
             started = time.monotonic()
-            with pytest.raises(ApiError) as refused:
-                extract._ask("rules", {"type": "object", "properties": {}}, "text")  # every reader asks through here
+            llm.answer_by(time.monotonic() + 2)  # a regression waits 2 s and fails, never hangs the suite
+            try:
+                with pytest.raises(ApiError) as refused:
+                    extract._ask("rules", {"type": "object", "properties": {}}, "text")  # every reader asks through here
+            finally:
+                llm.answer_by(None)
             assert (refused.value.status, refused.value.code) == (422, "needs_model") and time.monotonic() - started < 1
         finally:
             llm._lock.release()

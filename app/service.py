@@ -420,6 +420,14 @@ def analyse(data: bytes, options: dict, asked: dict, max_pages: int) -> dict:
 
 
 def note_if_slow(route: str, result: dict, asked) -> None:  # noqa: ANN001
+    """The slow-read line; a fault in it never spoils the answer it is about."""
+    try:
+        _note_if_slow(route, result, asked)
+    except Exception:  # noqa: BLE001 - only a log line
+        log.warning("slow read: the line could not be written for route=%s", route)
+
+
+def _note_if_slow(route: str, result: dict, asked) -> None:  # noqa: ANN001
     """One warning line for a sync reading slower than settings.slow_read_seconds: the call, the type
     asked for (`asked`: a kind name or a list of them, as checked against the catalogue), what it was
     read as and how, its pages and its timings. Never any text, value, file name or external_ref."""
