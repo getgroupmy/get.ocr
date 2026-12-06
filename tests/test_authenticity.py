@@ -109,21 +109,25 @@ def test_a_printed_word_or_crest_shown_twice_is_no_copy():
 
 def test_a_patch_from_another_jpeg_is_recompressed_regions(page):
     _, _, decoded = page
-    r = check(S.jpeg(S.paste_recompressed(decoded, 50, seed=3), 90))
+    r = check(S.jpeg(S.paste_recompressed(decoded, 50, seed=3), 90, S.camera_exif()))
     assert r["status"] == "suspicious" and "recompressed_regions" in codes(r)
     assert "copy_move" not in codes(r)
     # a clean, noiseless patch in a noisy photo: its noise disagrees with the ring around it as well
-    r = check(S.jpeg(S.paste_recompressed(decoded, 70, seed=3, digital=True), 90))
+    r = check(S.jpeg(S.paste_recompressed(decoded, 70, seed=3, digital=True), 90, S.camera_exif()))
     assert {"recompressed_regions", "splice"} <= set(codes(r))
     assert all(x["severity"] == "high" for x in r["reasons"] if x["code"] in ("splice", "recompressed_regions"))
+    # the same file once a messaging app or an editor has re-saved it, its camera's details gone: an honest re-save
+    # looks the same, so the check is not judged
+    r = check(S.jpeg(S.paste_recompressed(decoded, 50, seed=3), 90))
+    assert r["status"] == "clear" and [c["result"] for c in r["checks"] if c["name"] == "recompressed_regions"] == ["skip"]
 
 
 def test_tiny_or_blurred_is_low_quality(page):
     _, _, decoded = page
-    for data in (S.jpeg(decoded[::4, ::4].copy(), 90), S.jpeg(S.blurred(decoded, 4), 90)):
+    for data in (S.jpeg(decoded[::4, ::4].copy(), 90), S.jpeg(S.blurred(decoded, 8), 90)):
         r = check(data)
         assert (r["status"], r["recommended_action"], codes(r)) == ("inconclusive", "resubmit", ["low_quality"])
-    small_vehicle = S.jpeg(S.photographed(S.vehicle(700, 520, 1), 1), 92, S.camera_exif())
+    small_vehicle = S.jpeg(S.photographed(S.vehicle(520, 360, 1), 1), 92, S.camera_exif())
     assert check(small_vehicle, "vehicle_photo")["status"] == "clear"  # a photo may be smaller than a document
     assert codes(check(small_vehicle, "mykad")) == ["low_quality"]
 

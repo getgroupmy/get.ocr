@@ -28,7 +28,7 @@ log = logging.getLogger("ocr.authenticity")
 
 # --- the contract ------------------------------------------------------------------------------
 SCHEMA_VERSION = "1"
-POLICY_VERSION = "2026-12-06.2"
+POLICY_VERSION = "2026-12-06.3"
 DOCUMENT_TYPES = ("mykad", "passport", "driving_licence", "vocational_licence", "vehicle_registration", "road_tax",
                   "motor_insurance", "driver_permit", "driver_card", "vehicle_inspection", "ssm_certificate",
                   "bank_letter", "authorisation_letter", "certificate", "vehicle_photo", "other")
@@ -40,8 +40,8 @@ REASON_CODES = ("ai_generated", "ai_edited", "splice", "text_altered", "copy_mov
 CHECKS = ("low_quality", "metadata_inconsistent", "screen_capture", "copy_move", "recompressed_regions", "splice",
           "ai_generated", "ai_edited", "text_altered")
 RESERVED = ("ai_generated", "ai_edited", "text_altered")  # present, always "skip": not judged yet
-MODEL_VERSIONS = {"low_quality": "laplacian-1", "metadata_inconsistent": "exif-2", "screen_capture": "moire-1",
-                  "copy_move": "orb-noise-1", "recompressed_regions": "bag-2", "splice": "noise-1",
+MODEL_VERSIONS = {"low_quality": "laplacian-2", "metadata_inconsistent": "exif-2", "screen_capture": "moire-1",
+                  "copy_move": "orb-noise-1", "recompressed_regions": "bag-3", "splice": "noise-1",
                   "ai_generated": "reserved-0", "ai_edited": "reserved-0", "text_altered": "reserved-0"}
 SEVERITY = {"copy_move": "high", "recompressed_regions": "high", "splice": "high", "low_quality": "medium",
             "unsupported_file": "medium", "metadata_inconsistent": "low"}  # screen_capture: by what it found
@@ -59,10 +59,11 @@ DEADLINE_SECONDS = 40.0  # past this the answer is "inconclusive" + "retry" (a t
 MAX_PIXELS = 25_000_000
 
 # --- low_quality --------------------------------------------------------------------------------
-MIN_SIDE_DOCUMENT = 600  # shortest side of a picture of a document, in pixels
-MIN_SIDE_PHOTO = 480  # of a vehicle photo
+MIN_SIDE_DOCUMENT = 400  # shortest side of a picture of a document, in pixels (real papers read down to about this)
+MIN_SIDE_PHOTO = 320  # of a vehicle photo
 BLUR_SIDE = 1000  # sharpness is measured on a copy this long, so that it does not depend on the camera
-BLUR_MIN_SHARPNESS = 60.0  # variance of the Laplacian at BLUR_SIDE below which a picture is too blurred
+BLUR_MIN_SHARPNESS = 20.0  # variance of the Laplacian at BLUR_SIDE below which a picture is too blurred (no real
+# paper the readers could read scored under this; at 60, one in twenty that was read in full was refused)
 
 # --- metadata_inconsistent (informational) -------------------------------------------------------
 THUMB_MIN_CORRELATION = 0.6  # the EXIF thumbnail against the picture, both at the thumbnail's size
@@ -868,7 +869,8 @@ def _page_checks(pic: Picture, meta: Meta, document_type: Optional[str], read_te
     if out["low_quality"].result == "flag":
         return out  # too small or too blurred for its pixels to say anything: the driver retakes it
     run("copy_move", check_copy_move, pic)
-    run("recompressed_regions", check_recompressed_regions, pic)
+    if meta.camera:  # a file as a camera saved it; once a messaging app or an editor has re-saved it, an honest
+        run("recompressed_regions", check_recompressed_regions, pic)  # re-save looks like a pasted region: skip
     regions = [f.region for f in (out["copy_move"], out["recompressed_regions"]) if f.result == "flag" and f.region]
     run("splice", check_splice, pic, regions)
     return out

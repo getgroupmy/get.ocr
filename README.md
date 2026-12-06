@@ -1399,7 +1399,7 @@ curl -H "X-API-Key: $KEY" -F file=@licence.jpg -F document_type=driving_licence 
   "reasons": [{"code": "copy_move", "severity": "high", "page": 1}],
   "checks": [{"name": "copy_move", "result": "flag", "score": 1.0, "page": 1}, "... one per check and page"],
   "model_versions": {"copy_move": "orb-noise-1", "...": "..."},
-  "policy_version": "2026-12-06.2"
+  "policy_version": "2026-12-06.3"
 }
 ```
 
@@ -1420,11 +1420,11 @@ never change the status on their own: when they are the only reasons the answer 
 | Code | Severity | What it means |
 |---|---|---|
 | `copy_move` | high | A region of the picture copied elsewhere in it: keypoints (ORB) that match other keypoints under one move, over a region of some size, **confirmed by the copy carrying the same camera noise as its source**. A word, crest or table row printed twice matches in shape but each print has its own noise, so it is not flagged; a picture with no noise at all (a screenshot, a drawn page) is never flagged. |
-| `recompressed_regions` | high | JPEG only: one compact region carries the 8x8 block grid of another JPEG compression, at another offset than the file's own, that the rest of the picture does not have (a patch pasted in from another JPEG). A crop and a re-save of the whole picture leaves the earlier grid everywhere and is not flagged; neither are text edges (each tile is judged by its median run). A grid one pixel off the file's own (offset 1 or 7) counts only when the same place shows a foreign grid both across and down: one way only, it is the file's own compression on lines of print (a card photo cropped by a pixel and re-saved, or re-saved at quality 70, showed it over its text). |
+| `recompressed_regions` | high | JPEG only, and only a file as a camera saved it (its EXIF names the camera or the exposure); once a messaging app, the phone's editor or a scanner app has re-saved it, an honest re-save looks like a pasted region, and the check is `skip`. On the owner's real papers, nearly all forwarded through a messaging app, judging those gave about one false "suspicious" in 24. When judged: one compact region carries the 8x8 block grid of another JPEG compression, at another offset than the file's own, that the rest of the picture does not have (a patch pasted in from another JPEG). A crop and a re-save of the whole picture leaves the earlier grid everywhere and is not flagged; neither are text edges (each tile is judged by its median run). A grid one pixel off the file's own (offset 1 or 7) counts only when the same place shows a foreign grid both across and down: one way only, it is the file's own compression on lines of print (a card photo cropped by a pixel and re-saved, or re-saved at quality 70, showed it over its text). |
 | `splice` | high | Only where clear: a region already flagged by one of the two above whose noise level differs from the ring around it by 2 times or more. Never given alone. |
 | `screen_capture` | low | Informational: a photo of a screen (a sharp colour moire wave over the whole picture), or a phone screenshot (a phone screen's width and shape, a flat status bar, no camera EXIF) that is not the MyJPJ app's. A screenshot of the MyJPJ app (e-VOC, licence) passes; it is told by reading the screenshot once with this service's own reader, only for a picture shaped like a screenshot. |
 | `metadata_inconsistent` | low | Informational: an image editor named in EXIF Software, XMP or a PDF's producer, a picture taken after it was last changed or dated in the future, a PDF modified before it was made, or an EXIF thumbnail that shows another picture. Phone camera apps and screenshots are normal. |
-| `low_quality` | medium | Shortest side under 600 pixels (480 for `vehicle_photo`), or too blurred (variance of the Laplacian under 60 on a copy 1000 pixels long). The pixel checks are not run on such a picture. |
+| `low_quality` | medium | Shortest side under 400 pixels (320 for `vehicle_photo`), or too blurred (variance of the Laplacian under 20 on a copy 1000 pixels long). Set on the owner's real papers: no paper the readers read in full scored under these, and most they could not read did. The pixel checks are not run on such a picture. |
 | `unsupported_file` | medium | Not an image or PDF this service can open, or a protected PDF. |
 | `ai_generated`, `ai_edited`, `text_altered` | - | **Not judged yet.** The checks are listed with result `skip` and score 0, and never give a reason; they will be turned on when shadow data shows they are accurate. |
 
@@ -1457,6 +1457,8 @@ re-saved at 90, or re-saved at the same size at 70 or 80 (WhatsApp-style), at 16
 and guilloche (all seeds), a pasted patch from a JPEG saved at quality 50, 60 or 70 (not 80: too
 close to the final 90 to tell), a colour-moire screen photo, tiny and blurred pictures, editor EXIF
 and a stale thumbnail.
+
+**On real papers.** Over 689 real papers of drivers (counted privately, nothing kept): 675 clear, 14 inconclusive (`low_quality`), none suspicious; median 0.2 s a picture.
 
 **Known misses** (it gives up rather than guess): a single line of text copied onto another field
 (the matched keypoints span only the line's height, and a text line holds almost no flat paper on
