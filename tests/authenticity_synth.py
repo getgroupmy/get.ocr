@@ -291,3 +291,33 @@ def scanned_pdf(img: np.ndarray, quality: int = 85) -> bytes:
     b = io.BytesIO()
     Image.fromarray(img).save(b, "PDF", resolution=200.0, quality=quality)
     return b.getvalue()
+
+
+def vehicle(w: int = 1200, h: int = 1600, seed: int = 0) -> np.ndarray:
+    """A made-up vehicle photo: sky and road, a car body with wheels, windows and a plate, and a
+    tiled wall behind (a pattern that repeats, as walls, fences and grilles do)."""
+    rng = np.random.default_rng(seed)
+    s = w / 1200
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = np.zeros((h, w, 3), np.float32)
+    img[:] = (150 + 60 * yy / h)[..., None] * np.array([0.6, 0.75, 1.0])  # sky
+    wall = (yy > 0.25 * h) & (yy < 0.55 * h)
+    tiles = (((xx // (37 * s)) + (yy // (23 * s))) % 2)[..., None] * np.array([25, 10, 5]) + np.array([150, 120, 100])
+    img[wall] = tiles[wall]
+    img[yy >= 0.55 * h] = (70, 72, 75)
+    im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
+    d = ImageDraw.Draw(im)
+    colour = tuple(int(c) for c in rng.integers(30, 220, 3))
+    d.rounded_rectangle([int(0.1 * w), int(0.45 * h), int(0.9 * w), int(0.75 * h)], radius=int(60 * s), fill=colour)
+    d.polygon([(int(0.25 * w), int(0.45 * h)), (int(0.35 * w), int(0.33 * h)), (int(0.68 * w), int(0.33 * h)),
+               (int(0.78 * w), int(0.45 * h))], fill=colour)
+    d.polygon([(int(0.3 * w), int(0.44 * h)), (int(0.37 * w), int(0.35 * h)), (int(0.5 * w), int(0.35 * h)),
+               (int(0.5 * w), int(0.44 * h))], fill=(40, 50, 60))
+    for cx in (0.25, 0.75):
+        r = int(0.08 * w)
+        d.ellipse([int(cx * w) - r, int(0.75 * h) - r, int(cx * w) + r, int(0.75 * h) + r], fill=(20, 20, 20))
+        d.ellipse([int(cx * w) - r // 2, int(0.75 * h) - r // 2, int(cx * w) + r // 2, int(0.75 * h) + r // 2],
+                  fill=(170, 170, 175))
+    d.rectangle([int(0.4 * w), int(0.62 * h), int(0.6 * w), int(0.67 * h)], fill=(250, 250, 250), outline=(0, 0, 0))
+    d.text((int(0.42 * w), int(0.625 * h)), "WXY 1234", fill=(0, 0, 0), font=_font(int(40 * s)))
+    return np.asarray(im)

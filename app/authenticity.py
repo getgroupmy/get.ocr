@@ -59,6 +59,10 @@ MIN_SIDE_PHOTO = 480  # of a vehicle photo
 BLUR_SIDE = 1000  # sharpness is measured on a copy this long, so that it does not depend on the camera
 BLUR_MIN_SHARPNESS = 60.0  # variance of the Laplacian at BLUR_SIDE below which a picture is too blurred
 
+# --- metadata_inconsistent (informational) -------------------------------------------------------
+THUMB_MIN_CORRELATION = 0.6  # the EXIF thumbnail against the picture, both at the thumbnail's size
+THUMB_MAX_CELL_DIFFERENCE = 0.4  # mean difference (in standard deviations) in any of 4x4 cells: an edit since
+
 # --- screen_capture -----------------------------------------------------------------------------
 # a screenshot: no camera EXIF, a phone screen's width and shape, and a flat status bar at the top
 PHONE_SCREEN_WIDTHS = frozenset({640, 720, 750, 768, 800, 828, 1080, 1125, 1170, 1179, 1206, 1242, 1260, 1284, 1290,
@@ -75,7 +79,7 @@ MYJPJ_WORDS = re.compile(r"my\s*jpj|fullscreen\s*view|show\s*qr|last\s*generated
 MOIRE_TILE = 256
 MOIRE_GRID = 4  # tiles across and down, spread over the middle of the picture
 MOIRE_MIN_RADIUS = 6  # frequencies below this (in bins of a tile) are shading, not a pattern
-MOIRE_MIN_PROMINENCE = 60.0  # the peak's power over the median power of the tile's colour spectrum
+MOIRE_MIN_PROMINENCE = 1000.0  # the peak's power over the median power of the colour spectrum 3 to 8 bins around it
 MOIRE_MIN_CHROMA_RATIO = 1.3  # colour amplitude over brightness amplitude at the peak: print varies in brightness
 MOIRE_MIN_AMPLITUDE = 1.5  # levels (0-255) of the colour wave at the peak
 MOIRE_MIN_TILES = 3
@@ -95,6 +99,7 @@ CM_MAX_MODELS = 6
 # A printed word or logo shown twice is alike in shape but its camera noise is not; a region copied in
 # an editor carries its noise with it. The match is confirmed on the noise of the flat paper inside it.
 CM_FLAT_GRADIENT = 10.0  # levels: steeper is an edge, and the 8 pixels around an edge are left out (JPEG ringing)
+CM_FLAT_SLOPE = 2.0  # levels a pixel on a copy blurred by 3 pixels: steeper is the shoulder of an edge
 CM_BAND = (0.8, 2.5)  # pixels: the blurs whose difference is the grain compared
 CM_NOISE_MIN_STD = 0.6  # levels of grain needed on both sides: a picture with none proves nothing
 CM_GROW = 48  # pixels: the matched keypoints' box is grown by this much, as the copy reaches past its keypoints
@@ -105,17 +110,21 @@ CM_MIN_PIXELS = 1500  # flat pixels where it agrees, for a flag (score 0.5 at th
 
 # --- recompressed_regions (JPEG) ----------------------------------------------------------------
 # The 8x8 block grid of an earlier JPEG compression: a patch from another JPEG pasted in brings its
-# own grid, at its own offset, where the rest of the picture has none.
-BAG_TILE = 32  # window of 2x2 tiles (64 pixels): 8 block boundaries of each phase in each direction
-BAG_EDGE_MAX = 12.0  # steps larger than this are print or edges, not block boundaries
-BAG_MIN_EXCESS = 0.35  # levels by which the boundaries of one phase stand out, in a window
-BAG_MIN_CONTRAST = 4.0  # ... over the spread of the other phases
-BAG_MIN_VALID = 0.3  # share of a window's pixels that must be smooth enough to count
-BAG_MIN_CLUSTER = 6  # windows, side by side, with the same foreign grid
+# own grid, at its own offset, where the rest of the picture has none. Runs of 8 pixels that lie
+# inside one block of an earlier compression are poor in high frequencies.
+BAG_TILE = 32  # windows of 2x2 tiles (64 pixels)
+BAG_MIN_ACTIVITY = 0.5  # mean log energy of a window's runs: below it the window is too flat to tell
+BAG_MIN_DROP = 0.2  # how much poorer the runs at the window's foreign offset are than at the others (log energy)
+BAG_MIN_CONTRAST = 3.0  # ... over the spread of the others
+BAG_MIN_CLUSTER = 10  # windows, side by side, with the same foreign grid
+BAG_MIN_SIDE = 3  # windows: the region is at least this wide and tall
+BAG_NEXT_TO_OWN = 2.0  # a grid one pixel off the file's own must stand out this many times more (its runs are
+#                        poorer anyway where the file's own compression is strong)
+BAG_USUAL_UNEVEN = 0.12  # the usual window's runs this uneven over the offsets 2 to 6: the whole picture has been
+#                          compressed on another grid before (a crop and a re-save), and no region is judged
 BAG_MAX_REGION_SHARE = 0.25  # a foreign grid over more of the picture than this is the whole picture's history
-BAG_REST_RATIO = 0.25  # the same grid in the rest of the picture, as a share of its strength in the region: more
-#                        is an earlier compression of the whole picture (a crop and a re-save), not a patch
-BAG_REST_MIN_WINDOWS = 50
+BAG_MIN_SHARE = 0.6  # of all the windows with that foreign grid: the region holds most of them, or it is the
+#                     history of the whole picture (a crop and a re-save) showing where the picture has detail
 
 # --- splice -------------------------------------------------------------------------------------
 SPLICE_TILE = 32
@@ -317,10 +326,10 @@ def _thumbnail_differs(thumb: bytes, gray: np.ndarray) -> Optional[bool]:
         return None
     main = cv2.resize(gray, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32)
     a, b = (t - t.mean()) / (t.std() + 1e-6), (main - main.mean()) / (main.std() + 1e-6)
-    if float((a * b).mean()) < 0.6:
+    if float((a * b).mean()) < THUMB_MIN_CORRELATION:
         return True
     cells = np.abs(a - b)[: th // 4 * 4, : tw // 4 * 4].reshape(4, th // 4, 4, tw // 4).mean(axis=(1, 3))
-    return bool(cells.max() > 0.6)
+    return bool(cells.max() > THUMB_MAX_CELL_DIFFERENCE)
 
 
 def check_metadata(meta: Meta, first: Optional[Picture]) -> Finding:
@@ -374,7 +383,7 @@ def is_myjpj(rgb: np.ndarray, read_text: Optional[Callable]) -> bool:
 
 
 def moire(rgb: np.ndarray) -> tuple[int, int]:
-    """(tiles with colour moire, tiles looked at). The colour of a screen's red, green and blue
+    """(tiles with the same colour moire, tiles looked at). The colour of a screen's red, green and blue
     sub-pixels, sampled by a camera, beats into waves of colour at a sharp frequency; printed
     patterns (guilloche, hatching) vary in brightness at least as much as in colour."""
     import cv2
@@ -393,7 +402,7 @@ def moire(rgb: np.ndarray) -> tuple[int, int]:
               & ~(grid(FY) & grid(FX)))
     ys = np.linspace(int(0.05 * h), h - t - int(0.05 * h), MOIRE_GRID).astype(int) if h - t > 0.1 * h else [(h - t) // 2]
     xs = np.linspace(int(0.05 * w), w - t - int(0.05 * w), MOIRE_GRID).astype(int) if w - t > 0.1 * w else [(w - t) // 2]
-    hits = total = 0
+    peaks, total = [], 0
     for y in sorted(set(int(v) for v in ys)):
         for x in sorted(set(int(v) for v in xs)):
             tile = ycc[y:y + t, x:x + t].astype(np.float32)
@@ -403,19 +412,20 @@ def moire(rgb: np.ndarray) -> tuple[int, int]:
                 spectra.append(np.abs(np.fft.rfft2((ch - ch.mean()) * win)) ** 2)
             luma, chroma = spectra[0], spectra[1] + spectra[2]
             total += 1
-            values = chroma[usable]
-            median = float(np.median(values))
-            if median <= 0:
-                continue
             at = np.unravel_index(int(np.argmax(np.where(usable, chroma, -1))), chroma.shape)
-            if chroma[at] / median < MOIRE_MIN_PROMINENCE:
+            # against the spectrum just around it: a wave is one sharp peak, an edge or a pattern of patches is broad
+            ring = usable & (np.hypot(FY - FY[at], FX - FX[at]) >= 3) & (np.hypot(FY - FY[at], FX - FX[at]) <= 8)
+            around = float(np.median(chroma[ring])) if ring.any() else 0.0
+            if around <= 0 or chroma[at] / around < MOIRE_MIN_PROMINENCE:
                 continue
             y0, y1, x0, x1 = max(at[0] - 1, 0), at[0] + 2, max(at[1] - 1, 0), at[1] + 2
             c_power, l_power = float(chroma[y0:y1, x0:x1].sum()), float(luma[y0:y1, x0:x1].sum())
             amplitude = 2 * np.sqrt(c_power) / float(win.sum())
             if amplitude >= MOIRE_MIN_AMPLITUDE and np.sqrt(c_power / max(l_power, 1e-6)) >= MOIRE_MIN_CHROMA_RATIO:
-                hits += 1
-    return hits, total
+                peaks.append((float(FY[at]), float(FX[at])))
+    # a screen's moire is one wave over the whole picture: the tiles agree on where its peak is
+    agree = max((sum(1 for q in peaks if abs(q[0] - p[0]) <= 1 and abs(q[1] - p[1]) <= 1) for p in peaks), default=0)
+    return agree, total
 
 
 def check_screen_capture(pic: Picture, meta: Meta, read_text: Optional[Callable]) -> Finding:
@@ -454,7 +464,10 @@ def _flat(gray: np.ndarray) -> np.ndarray:
     import cv2
     g = cv2.GaussianBlur(gray.astype(np.float32), (5, 5), 1.0)
     steep = (np.abs(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)) + np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3))) / 4
-    edges = (steep > CM_FLAT_GRADIENT).astype(np.uint8)
+    wide = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 3.0)
+    slope = (np.abs(cv2.Sobel(wide, cv2.CV_32F, 1, 0, ksize=3)) + np.abs(cv2.Sobel(wide, cv2.CV_32F, 0, 1, ksize=3))) / 4
+    # a sharp edge, or the soft shoulder of one in a blurred picture (identical in two prints of the same word)
+    edges = ((steep > CM_FLAT_GRADIENT) | (slope > CM_FLAT_SLOPE)).astype(np.uint8)
     near = cv2.dilate(edges, np.ones((17, 17), np.uint8)) > 0
     return ~near & (gray > 5) & (gray < 250)
 
@@ -559,9 +572,10 @@ def check_copy_move(pic: Picture) -> Finding:
         full = model.astype(np.float64).copy()
         full[:, 2] /= scale
         angle = abs(float(np.degrees(np.arctan2(model[1, 0], model[0, 0]))))
-        agree = _confirm(gray, box, full, scale, angle < 0.5 and abs(zoom - 1) < 0.01)
+        shift = tuple(np.median(d - s, axis=0) / scale)
+        agree = _confirm(gray, box, full, shift, scale, angle < 0.5 and abs(zoom - 1) < 0.01)
         if agree > best:
-            dx, dy = full[0, 2], full[1, 2]
+            dx, dy = shift
             best, where = agree, (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
     score = round(min(1.0, 0.5 * best / CM_MIN_PIXELS), 3)
     if best >= CM_MIN_PIXELS:
@@ -569,7 +583,7 @@ def check_copy_move(pic: Picture) -> Finding:
     return Finding("pass", score)
 
 
-def _confirm(gray: np.ndarray, box: tuple, full: np.ndarray, scale: float, shift_only: bool) -> int:
+def _confirm(gray: np.ndarray, box: tuple, full: np.ndarray, shift: tuple, scale: float, shift_only: bool) -> int:
     """Pixels of flat paper in `box` (grown by CM_GROW) whose noise is the same where the move takes them."""
     import cv2
     h, w = gray.shape
@@ -586,135 +600,125 @@ def _confirm(gray: np.ndarray, box: tuple, full: np.ndarray, scale: float, shift
                              borderMode=cv2.BORDER_REFLECT)
         return _noise_agreement(src, dst)[1]
 
-    def at(dx: int, dy: int, a0: int, b0: int, a1: int, b1: int) -> Optional[np.ndarray]:
-        if a0 + dx < 0 or b0 + dy < 0 or a1 + dx > w or b1 + dy > h:
-            return None
-        return gray[b0 + dy:b1 + dy, a0 + dx:a1 + dx]
-    # an editor's copy moves by whole pixels: find the exact move near the estimate on the middle of the box
-    reach = int(np.ceil(1 / scale)) + 1
-    cx, cy = int(round(full[0, 2])), int(round(full[1, 2]))
+    # an editor's copy moves by whole pixels: find the exact move near the estimate, on the middle of the box
+    reach = int(np.ceil(2 / scale)) + 1
+    cx, cy = int(round(shift[0])), int(round(shift[1]))
     mx, my = (x0 + x1) // 2, (y0 + y1) // 2
-    core = (max(x0, mx - 200), max(y0, my - 200), min(x1, mx + 200), min(y1, my + 200))
-    best, move = -1.0, None
-    for dy in range(cy - reach, cy + reach + 1):
-        for dx in range(cx - reach, cx + reach + 1):
-            dst = at(dx, dy, *core)
-            if dst is None:
-                continue
-            corr = _noise_agreement(gray[core[1]:core[3], core[0]:core[2]], dst)[0]
-            if corr > best:
-                best, move = corr, (dx, dy)
-    if move is None or best < CM_MIN_CORE_CORRELATION:
+    a0, b0, a1, b1 = max(x0, mx - 200), max(y0, my - 200), min(x1, mx + 200), min(y1, my + 200)
+    if a0 + cx - reach < 0 or b0 + cy - reach < 0 or a1 + cx + reach > w or b1 + cy + reach > h:
         return 0
-    dst = at(move[0], move[1], x0, y0, x1, y1)
-    return 0 if dst is None else _noise_agreement(src, dst)[1]
+    area = gray[b0 + cy - reach:b1 + cy + reach, a0 + cx - reach:a1 + cx + reach]
+    fit = cv2.matchTemplate(_band(area), _band(gray[b0:b1, a0:a1]), cv2.TM_CCOEFF_NORMED)
+    _, top, _, (ix, iy) = cv2.minMaxLoc(fit)
+    if top < CM_MIN_CORE_CORRELATION:
+        return 0
+    dx, dy = cx - reach + ix, cy - reach + iy
+    if x0 + dx < 0 or y0 + dy < 0 or x1 + dx > w or y1 + dy > h:
+        return 0
+    return _noise_agreement(src, gray[y0 + dy:y1 + dy, x0 + dx:x1 + dx])[1]
 
 
-def _phase_profiles(y: np.ndarray, axis: int) -> tuple[np.ndarray, np.ndarray]:
-    """For each window of 2x2 tiles: how much the block boundaries of each of the 8 phases stand out
-    along `axis` (1: columns, 0: rows), as the median over the window's 8 boundaries of that phase,
-    and whether enough of the window was smooth enough to count. Shapes (nty-1, ntx-1, 8), (nty-1, ntx-1)."""
+_DCT8 = np.sqrt(2 / 8) * np.cos(np.pi * (2 * np.arange(8)[None, :] + 1) * np.arange(8)[:, None] / 16)
+_HIGH = np.ascontiguousarray(_DCT8[5:].T).astype(np.float32)  # the three highest of the 8 frequencies
+
+
+def _grid_profiles(y: np.ndarray, axis: int) -> tuple[np.ndarray, np.ndarray]:
+    """For each window of 2x2 tiles and each of the 8 offsets of a block grid along `axis` (1: across,
+    0: down): the mean log energy of the highest frequencies of 8-pixel runs starting at that offset.
+    A JPEG compression leaves its runs poor in them; at a shifted offset a run straddles two blocks
+    and is not. Shapes (nty-1, ntx-1, 8) and, whether the window holds enough detail to tell, (nty-1, ntx-1)."""
     if axis == 0:
-        p, ok = _phase_profiles(y.T, 1)
+        p, ok = _grid_profiles(np.ascontiguousarray(y.T), 1)
         return p.transpose(1, 0, 2), ok.T
     t = BAG_TILE
     h, w = y.shape
-    d = np.abs(np.diff(y, axis=1))  # d[:, b]: the step from column b to b + 1
-    ex = d[:, 1:-1] - 0.5 * (d[:, :-2] + d[:, 2:])
-    valid = np.maximum(np.maximum(d[:, :-2], d[:, 1:-1]), d[:, 2:]) < BAG_EDGE_MAX
-    e = np.zeros((h, w), np.float32)
-    v = np.zeros((h, w), np.float32)
-    e[:, 1:w - 2] = np.where(valid, ex, 0)  # column b: the boundary after it
-    v[:, 1:w - 2] = valid
-    nty, ntx = h // t, w // t
-    e, v = e[: nty * t, : ntx * t], v[: nty * t, : ntx * t]
-    es = e.reshape(nty, t, ntx * t).sum(axis=1)  # per band of rows, per column
-    vs = v.reshape(nty, t, ntx * t).sum(axis=1)
-    es, vs = es[:-1] + es[1:], vs[:-1] + vs[1:]  # bands of two tiles
-    col = es / np.maximum(vs, 1)
-    col = col.reshape(nty - 1, ntx, t // 8, 8)
-    both = np.concatenate([col[:, :-1], col[:, 1:]], axis=2)  # windows of two tiles across: 8 boundaries a phase
-    profile = np.median(both, axis=2)
-    share = vs.reshape(nty - 1, ntx, t).sum(axis=2)
-    share = (share[:, :-1] + share[:, 1:]) / float(4 * t * t)
-    return profile.astype(np.float32), share >= BAG_MIN_VALID
+    nty, ntx = h // t, (w - 7) // t
+    out = np.empty((nty, ntx, 8), np.float32)
+    rows = y[: nty * t]
+    for o in range(8):
+        runs = rows[:, o:o + ntx * t].reshape(-1, 8)  # every run of 8 starting at this offset: run j in tile j // 4
+        c = runs @ _HIGH
+        energy = np.log1p((c * c).sum(axis=1)).reshape(nty, t, ntx, t // 8).transpose(0, 2, 1, 3)
+        energy = energy.reshape(nty, ntx, -1)  # the tile's runs: the median, so that one straight edge
+        half = energy.shape[2] // 2  # of print (which a run boundary may happen to meet) does not count
+        out[:, :, o] = np.partition(energy, half, axis=2)[:, :, half]
+    win = (out[:-1, :-1] + out[1:, :-1] + out[:-1, 1:] + out[1:, 1:]) / 4
+    return win, win.mean(axis=2) >= BAG_MIN_ACTIVITY
 
 
-def _confident(profile: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(phase, its excess over the other phases, whether it stands out) of each window."""
-    phase = np.argmax(profile, axis=2)
-    top = np.take_along_axis(profile, phase[..., None], axis=2)[..., 0]
-    others = np.sort(profile, axis=2)[..., :-1]
-    excess = top - others.mean(axis=2)
-    spread = others.std(axis=2) + 0.02
-    return phase, excess, (excess >= BAG_MIN_EXCESS) & (excess / spread >= BAG_MIN_CONTRAST)
+def _foreign(profile: np.ndarray, ok: np.ndarray) -> tuple:
+    """(the picture's usual profile, each window's against it, the offset other than the file's own
+    (0) whose runs are the poorest in it, whether that stands out). The usual profile (the median
+    window's) holds the grid of the file's own compression and of any earlier one of the whole
+    picture; only what differs from it in one place is foreign."""
+    centred = profile - profile.mean(axis=2, keepdims=True)
+    usual = np.median(centred[ok], axis=0) if ok.any() else np.zeros(8, np.float32)
+    d = centred - usual
+    # where the file's own compression is strong, the runs one pixel off its grid (1 and 7) are poorer
+    # too, both alike: only what one of them has beyond the other counts
+    both = np.minimum(np.maximum(d[..., 1], d[..., 7]), 0)
+    d[..., 1] -= both
+    d[..., 7] -= both
+    offset = np.argmin(d[..., 1:], axis=2) + 1
+    low = np.take_along_axis(d, offset[..., None], axis=2)[..., 0]
+    keep = np.ones(d.shape, bool)
+    keep[..., 0] = False
+    np.put_along_axis(keep, offset[..., None], False, axis=2)
+    others = d[keep].reshape(d.shape[0], d.shape[1], 6)
+    drop = others.mean(axis=2) - low
+    spread = others.std(axis=2) + 0.01
+    return usual, d, offset, ok & (drop >= BAG_MIN_DROP) & (drop / spread >= BAG_MIN_CONTRAST)
 
 
 def check_recompressed_regions(pic: Picture) -> Finding:
     """A region carrying the 8x8 grid of another JPEG compression than the rest of the picture.
-    The file's own last compression is at phase 7 in both directions; a grid at another offset
-    found in one compact region, and not in the rest of the picture (where a crop and a re-save
-    would leave it everywhere), is a patch pasted in from another JPEG."""
+    The file's own last compression is at offset 0 (in stored pixels) in both directions; a grid at
+    another offset found in one compact region, and not in the rest of the picture (where a crop and
+    a re-save would leave it everywhere), is a patch pasted in from another JPEG."""
     import cv2
     if pic.rgb is None or not pic.jpeg:
         return _skip()
     y = pic.gray.astype(np.float32)
     if min(y.shape) < 4 * BAG_TILE:
         return _skip()
-    ph, okh = _phase_profiles(y, 1)
-    pv, okv = _phase_profiles(y, 0)
-    n0, n1 = min(ph.shape[0], pv.shape[0]), min(ph.shape[1], pv.shape[1])
-    ph, okh, pv, okv = ph[:n0, :n1], okh[:n0, :n1], pv[:n0, :n1], okv[:n0, :n1]
-    px, exh, ch = _confident(ph)
-    py, exv, cv_ = _confident(pv)
-    sure = ch & cv_ & okh & okv
-    foreign = sure & ((px != 7) | (py != 7))
-    combo = px * 8 + py
-    windows = n0 * n1
     best, where = 0.0, None
-    for c in np.unique(combo[foreign]):
-        mask = (foreign & (combo == c)).astype(np.uint8)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        for k in range(1, count):
-            size = int(stats[k, cv2.CC_STAT_AREA])
-            if size < BAG_MIN_CLUSTER:
-                continue
-            bx, by, bw, bh = (int(stats[k, i]) for i in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH,
-                                                         cv2.CC_STAT_HEIGHT))
-            if bw * bh > BAG_MAX_REGION_SHARE * windows:
-                continue
-            region = labels == k
-            near = np.zeros_like(mask)
-            near[max(by - 2, 0):by + bh + 2, max(bx - 2, 0):bx + bw + 2] = 1
-            rest = (near == 0) & okh & okv
-            if int(rest.sum()) < BAG_REST_MIN_WINDOWS:
-                continue
-            gx, gy = int(c) // 8, int(c) % 8
-            alone = True
-            for profile, phase in ((ph, gx), (pv, gy)):
-                if phase == 7:
+    for axis in (1, 0):
+        profile, ok = _grid_profiles(y, axis)
+        usual, d, offset, sure = _foreign(profile, ok)
+        if float(np.ptp(usual[2:7])) >= BAG_USUAL_UNEVEN:
+            continue  # the picture as a whole carries another grid: an earlier compression of all of it
+        windows = ok.size
+        for value in np.unique(offset[sure]):
+            mask = (sure & (offset == value)).astype(np.uint8)
+            total = int(mask.sum())
+            # windows a window apart are one region: a patch is seldom found whole in every window of it
+            grown = cv2.dilate(mask, np.ones((3, 3), np.uint8))
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(grown, connectivity=8)
+            for k in range(1, count):
+                region = (labels == k) & (mask > 0)
+                size = int(region.sum())
+                if size < BAG_MIN_CLUSTER or size < BAG_MIN_SHARE * total:
+                    continue  # small, or the same grid found in many places: the whole picture's history
+                bx, by, bw, bh = (int(stats[k, i]) for i in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH,
+                                                             cv2.CC_STAT_HEIGHT))
+                if bw * bh > BAG_MAX_REGION_SHARE * windows or min(bw, bh) < BAG_MIN_SIDE + 2:
+                    continue  # most of the picture, or a line of print along a run boundary
+                if _drop_at(d[region], int(value)) < BAG_MIN_DROP * (BAG_NEXT_TO_OWN if value in (1, 7) else 1):
                     continue
-                inside = _excess_at(profile[region], phase)
-                outside = _excess_at(profile[rest], phase)
-                if inside <= 0 or outside > BAG_REST_RATIO * inside:
-                    alone = False
-            if not alone:
-                continue
-            score = min(1.0, 0.5 * size / BAG_MIN_CLUSTER)
-            if score > best:
-                t = BAG_TILE
-                best, where = score, (bx * t, by * t, (bx + bw + 1) * t, (by + bh + 1) * t)
+                score = min(1.0, 0.5 * size / BAG_MIN_CLUSTER)
+                if score > best:
+                    t = BAG_TILE
+                    best, where = score, ((bx + 1) * t, (by + 1) * t, (bx + bw) * t, (by + bh) * t)
     if where is not None:
         return Finding("flag", round(best, 3), SEVERITY["recompressed_regions"], region=where)
     return Finding("pass", 0.0)
 
 
-def _excess_at(profiles: np.ndarray, phase: int) -> float:
-    """How much `phase` stands out of the mean profile of these windows, against the phases other
-    than it and than the file's own (7)."""
-    mean = profiles.mean(axis=0)
-    others = [mean[i] for i in range(8) if i not in (phase, 7)]
-    return float(mean[phase] - np.mean(others))
+def _drop_at(d: np.ndarray, offset: int) -> float:
+    """How much poorer the runs at `offset` are, on average over these windows, than at the other
+    offsets but the file's own (0)."""
+    mean = d.mean(axis=0)
+    return float(np.mean([mean[i] for i in range(1, 8) if i != offset]) - mean[offset])
 
 
 def noise_map(gray: np.ndarray) -> np.ndarray:
@@ -785,8 +789,8 @@ def _page_checks(pic: Picture, meta: Meta, document_type: Optional[str], read_te
         return out
     run("low_quality", check_low_quality, pic, document_type)
     run("screen_capture", check_screen_capture, pic, meta, read_text)
-    if out["low_quality"].result == "flag" and min(pic.gray.shape) < MIN_SIDE_PHOTO:
-        return out  # too small to say anything of its pixels
+    if out["low_quality"].result == "flag":
+        return out  # too small or too blurred for its pixels to say anything: the driver retakes it
     run("copy_move", check_copy_move, pic)
     run("recompressed_regions", check_recompressed_regions, pic)
     regions = [f.region for f in (out["copy_move"], out["recompressed_regions"]) if f.result == "flag" and f.region]
