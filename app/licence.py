@@ -173,7 +173,8 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
     when the pages are neither."""
     for page in pages:
         lines = sorted(page.get("lines") or [], key=lambda ln: _box(ln)[1])
-        lines = [ln for ln in lines if not _APP.fullmatch(" ".join(ln["text"].split()))]  # a MyJPJ screenshot's app
+        # a MyJPJ screenshot's app, an icon of its buttons read as a sign of another script ("品 SHOW QR") or not
+        lines = [ln for ln in lines if not _APP.fullmatch(" ".join(re.sub(r"[^\x00-\x7f]", " ", ln["text"]).split()) or "-")]
         if not lines:
             continue
         whole = " ".join(ln["text"] for ln in lines)
@@ -212,6 +213,7 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
         if dated is not None and kind == "driving_licence":
             got["validity"] = [dated[3]]
             values = [v for v in values if v is not dated]
+        address_end = None
         for x, y, bottom, text, ln in values:
             if _STOP.search(text) and "nationality" not in [lb["field"] for lb in labels if lb["y"] < y]:
                 continue
@@ -233,6 +235,13 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
                 owner = {"field": "name"}
             else:
                 continue
+            if owner["field"] == "address" and re.fullmatch(r"\d{1,3}", text) and "x" in owner \
+                    and abs(x - owner["x"]) > 0.2 * width:
+                continue  # a phone's battery level from the status bar at the screenshot's edge; a unit's number stands in the column
+            if owner["field"] == "address" and address_end is not None and y - address_end > 2.5 * height:
+                continue  # the address's lines follow one another: what stands well below them is off the card (an app's badge)
+            if owner["field"] == "address":
+                address_end = bottom
             got.setdefault(owner["field"], []).append(text)
         f: dict = {}
         if got.get("name"):
@@ -249,8 +258,7 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
         birth = re.search(_DATE, " ".join(got.get("date_of_birth", [])))
         if birth:
             f["date_of_birth"] = _iso(birth.groups())
-        got["address"] = [row for row in got.get("address", []) if not re.fullmatch(r"\d{1,3}", row)]  # a phone's battery
-        if got["address"]:
+        if got.get("address"):
             f["address"] = ", ".join(re.sub(r"^(NO|\d{5})(?=(?<=NO)\d|(?<=\d)[A-Z])", r"\1 ", row) for row in got["address"])
         if not got.get("classes"):
             code = [v[3] for v in values if re.fullmatch(r"(?:(?:B2|B1|E1|E2|A1|DA|[A-IM])\s?){1,8}", v[3]) and len(v[3]) <= 16

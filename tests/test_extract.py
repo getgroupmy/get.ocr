@@ -1598,7 +1598,8 @@ MYJPJ_TOP = [_at("12:45", 40, 10, 20), _at("87", 960, 10, 20), _at("Profile", 40
              _at("Driving Licence Vehicle", 40, 250), _at("Competent Driving Licence Vocational Licence", 40, 290)]
 MYJPJ_FOOT = [_at("EFFECTIVE", 60, 880), _at("Valid Period: 15/03/2024 until 14/03/2029", 60, 920, 20),
               _at("Please visit the JPJ branch to update your photo (if necessary)", 60, 955, 18), _at("FULLSCREEN", 60, 1010),
-              _at("SHOW QR BACK", 400, 1010), _at("VIEW", 60, 1040), _at("1", 980, 1100, 18),
+              _at("品 SHOW QR BACK", 400, 1010), _at("VIEW", 60, 1040), _at("1", 980, 1100, 18),
+              _at("2", 340, 1120, 16),  # the red badge on the app's inbox, under the address's column
               _at("HOME INBOX DIRECTORY PROFILE", 40, 1150, 18)]
 MYJPJ = MYJPJ_TOP + [
     _at("LESEN MEMANDU MALAYSIA", 60, 370), _at("DRIVINGLICENCE", 60, 400, 20), _at("MY", 900, 380),
@@ -1638,6 +1639,9 @@ def test_a_myjpj_licence_turned_on_its_side_leaves_the_phones_battery_out_of_the
     f = licence.parse([{"page": 1, "width": 1136, "lines": lines}])["fields"]
     assert f["address"] == "43 JALAN SHAIK MADAR, 11500 AYER ITAM, PULAU PINANG"
     assert f["holder_name"] == "LIM AH KOW BIN ABDULLAH" and f["classes"] == "B2 D"
+    # a unit's number on a line of its own stands in the address's column: it is kept
+    card = [ln for ln in DRIVING if ln["text"] != "43 JALAN SHAIK MADAR"] + [_at("12", 400, 455), _at("JALAN SHAIK MADAR", 400, 470)]
+    assert licence.parse([{"page": 1, "width": 1136, "lines": card}])["fields"]["address"].startswith("12, JALAN SHAIK MADAR")
 
 
 def test_a_vocational_licence_is_read_when_its_labels_are_misread():
