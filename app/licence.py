@@ -30,6 +30,12 @@ _LABEL = re.compile("|".join(f"(?P<{name}>{p})" for name, p in LABELS), re.I)
 _DATE = r"(\d{1,2})\s*[/.]\s*(\d{1,2})\s*[/.]\s*((?:19|20)\d{2})"
 _STOP = re.compile(r"ketua\s*pengarah|pengangkutan\s*jalan|^malaysia$", re.I)
 _KINDS = ("PSV", "GDL", "CDL", "PDL", "LDL")
+# the MyJPJ app's own words around the card in its screenshots: its tabs and lines in Title Case and its buttons and
+# bar in capitals, one or several on a line. Matched in that case, so the card's capital heading is never one of them.
+_APP_WORDS = (r"Competent Driving Licence|Vocational Licence|Fullscreen View Licence|Driving Licence|Vehicle|Profile|Refresh"
+              r"|Last generated on\s*[\d\-/.]+|Valid Period:?\s*[\d\-/.]+\s*until\s*[\d\-/.]+|Please visit the JPJ branch\b.*"
+              r"|EFFECTIVE|SHOW\s*QR|FULLSCREEN|VIEW|BACK|FRONT|HOME|INBOX|DIRECTORY|PROFILE")
+_APP = re.compile(rf"(?:(?:{_APP_WORDS})\s*)+")
 
 
 def _box(line: dict) -> tuple:
@@ -167,6 +173,10 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
     when the pages are neither."""
     for page in pages:
         lines = sorted(page.get("lines") or [], key=lambda ln: _box(ln)[1])
+        # a MyJPJ screenshot's app, an icon of its buttons read as a sign of another script ("品 SHOW QR") or not
+        lines = [ln for ln in lines if not _APP.fullmatch(" ".join(re.sub(r"[^\x00-\x7f]", " ", ln["text"]).split()) or "-")]
+        if not lines:
+            continue
         whole = " ".join(ln["text"] for ln in lines)
         kind = "vocational_licence" if VOCATIONAL.search(whole) else "driving_licence" if DRIVING.search(whole) else None
         if kind is None:
@@ -203,6 +213,7 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
         if dated is not None and kind == "driving_licence":
             got["validity"] = [dated[3]]
             values = [v for v in values if v is not dated]
+        address_end = None
         for x, y, bottom, text, ln in values:
             if _STOP.search(text) and "nationality" not in [lb["field"] for lb in labels if lb["y"] < y]:
                 continue
@@ -224,6 +235,13 @@ def parse(pages: list[dict], today: Optional[date] = None) -> Optional[dict]:
                 owner = {"field": "name"}
             else:
                 continue
+            if owner["field"] == "address" and re.fullmatch(r"\d{1,3}", text) and "x" in owner \
+                    and abs(x - owner["x"]) > 0.2 * width:
+                continue  # a phone's battery level from the status bar at the screenshot's edge; a unit's number stands in the column
+            if owner["field"] == "address" and address_end is not None and y - address_end > 2.5 * height:
+                continue  # the address's lines follow one another: what stands well below them is off the card (an app's badge)
+            if owner["field"] == "address":
+                address_end = bottom
             got.setdefault(owner["field"], []).append(text)
         f: dict = {}
         if got.get("name"):

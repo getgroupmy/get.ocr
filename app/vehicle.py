@@ -19,6 +19,7 @@ from __future__ import annotations
 import difflib
 import math
 import re
+import unicodedata
 from typing import Optional
 
 from . import engine, headings
@@ -41,6 +42,9 @@ _WEIGHT = re.compile(r"(?:\d{3,6}|\d{1,3}[,.]\d{3})\s*(?:kg)?\.?", re.I)
 _HEADING = re.compile(r"\W*(?:sijil\s*pemilikan\s*kenderaan|perakuan\s*pendaftaran\s*kenderaan|vehicle\s*ownership\s*certificate)\W*",
                       re.I)
 _OTHER = re.compile(r"insur|takaful|polis[iy]\b|schedule|jadual", re.I)
+# the MyJPJ app's own words around the certificate's picture: its buttons and its page's title and tabs, never a value
+_APP_WORDS = re.compile(r"\W*(?:back|front|fullscreen\s*view|vehicle\s*information|motor\s*vehicle\s*licen[cs]e)"
+                        r"(?:\W+(?:back|front|fullscreen\s*view|vehicle\s*information|motor\s*vehicle\s*licen[cs]e))*\W*", re.I)
 # label -> the field, or the two fields of a line that carries two values
 LABELS = [
     (r"(?:n[oö0]\.?\s*)?c[h]?as+is\s*/\s*(?:n[oö0]\.?\s*)?enjin", ("chassis_number", "engine_number")),
@@ -260,6 +264,32 @@ def _is_heading(text: str) -> bool:
 def _value(text: str) -> Optional[str]:
     text = re.sub(r"^[\s:;.]+", "", text).strip()
     return None if _EMPTY.match(text) else " ".join(text.split())
+
+
+# a word of the MyJPJ app's diagonal watermark ("Di MyJPJ ...") as OCR reads it into a line of the certificate
+_WATERMARK = re.compile(r"\W*(?:Di|My(?:[JI]P[JI]?)?)\W*")  # "MyJPJ", also cut short by the photo ("My", "MyJP")
+
+
+def _plain(text: str, old_card: bool = False) -> str:
+    """A line of the owner's name or address as printed: the accents OCR put on plain capitals folded away
+    ("\u00c9" is E), and on the app's certificate a word of its watermark ("Di", "MyJPJ") read into a line printed
+    in capitals dropped. Any other word with a small letter is the owner's own ("bin", "a/l", "Sdn Bhd", "Kg") or a
+    capital OCR read small ("SITl"), and is kept."""
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    if old_card:
+        return text
+    words = text.split()
+    mark = [w for w in words if _WATERMARK.fullmatch(w)]
+    rest = [w for w in words if w not in mark]
+    if mark and any(re.search(r"[A-Z]", w) for w in rest) and not any(re.search(r"[a-z]", w) for w in rest):
+        text = " ".join(rest)
+    return text
+
+
+def _condition(value: Optional[str]) -> bool:
+    """A registration condition holds words: digits, a sign or a stamp's date and time alone beside its label are the
+    phone's battery or clock, or a mark on the paper ("59", "+12", "12/03/2024 10:15")."""
+    return bool(value) and re.search(r"[A-Za-z]{2,}", value) is not None
 
 
 def _left(line: dict) -> float:
@@ -649,6 +679,7 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
         gone |= {id(ln) for ln in lines if _KIND.fullmatch(ln["text"].strip())
                  and (id(ln) in at_right or re.search(r"[\[\](){}]", ln["text"]))}
         lines = [ln for ln in lines if id(ln) not in gone]
+    lines = [ln for ln in lines if not _APP_WORDS.fullmatch(ln["text"])]
     rows = engine._rows(lines)
     first_label = None
     value_column = None  # where the values start: a line there with no label continues the value above
@@ -661,7 +692,14 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
             for ln in row:  # the certificate's own number stands at the right of the heading
                 if width and _left(ln) > 0.7 * width and re.fullmatch(r"[A-Z0-9]{6,12}", ln["text"].strip()):
                     serial = ln
-            continue
+            # below the labels the heading is a line of its own on the row of a value it does not belong to (the
+            # English sub-heading beside the postcode on a turned screenshot): only the heading's line is dropped
+            row = [ln for ln in row if ln is not serial and not (TITLE.search(ln["text"]) or _is_heading(ln["text"])
+                                                                  or re.search(r"jabatan\s*pengangkutan", ln["text"], re.I))]
+            # only the address runs on past such a row: a footer's date or signature beside the heading is no condition
+            if first_label is None or not row or "owner_address" not in (last, pending):
+                continue
+            text, marks = _labels(row)
         if old_card and (_STOP.search(text) or any(id(ln) in foot for ln in row)):
             break  # the office's part and the notes: nothing of the vehicle below, and a claim's number is no serial of the card
         if not marks:
@@ -673,6 +711,8 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
             value = _value(text)
             if value is None:
                 continue
+            if pending in ("owner_name", "owner_address") or last in ("owner_name", "owner_address"):
+                value = _plain(value, bool(old_card))
             # what stands under the chassis's or the engine's label may be the rest of the label ("No. Enjin", "/ No. Enjía"),
             # its digits on the next line: no number yet
             open_ = [n for n in ("chassis_number", "engine_number") if fields[n] is None or not re.search(r"\d", fields[n])]
@@ -695,7 +735,8 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
             elif fields["owner_id_number"] is None and re.fullmatch(r"\d{12}", value.replace(" ", "")):
                 fields["owner_id_number"] = value.replace(" ", "")  # twelve digits whose label "No. ID" was not read
             elif last == "registration_conditions":
-                conditions.append(value)
+                if _condition(value):
+                    conditions.append(value)
             elif old_card and last == "fuel_type" and fields["colour"] is None and re.fullmatch(r"[A-Z ]{3,20}", value):
                 fields["colour"] = value  # the colour stands under the fuel; its label "Warna" is often not read
             elif last == "owner_address" and value_column is not None and _left(row[0]) > value_column - 0.05 * max(width, 1):
@@ -708,11 +749,13 @@ def _page(lines: list[dict], width: float, laid: Optional[list] = None, old_card
             value = _value(text[m.end():marks[n + 1].start() if n + 1 < len(marks) else len(text)])
             last = target if isinstance(target, str) else target[0]
             pending = target if value is None else None
+            if value is not None and target in ("owner_name", "owner_address"):
+                value = _plain(value, bool(old_card))
             # the card's own number stands apart at the top right, its value there too: no edge of the values' column
             if value is not None and value_column is None and len(row) > 1 and target != "certificate_serial":
                 value_column = _left(row[1])
             if target == "registration_conditions":
-                if value:
+                if _condition(value):
                     conditions.append(value)
                 continue
             if value is None:
