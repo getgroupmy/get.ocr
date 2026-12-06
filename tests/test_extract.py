@@ -1590,6 +1590,56 @@ def test_a_licence_in_a_wallet_under_another_card_keeps_its_name():
     assert f["holder_name"] == "LIM AH KOW BIN ABDULLAH" and f["classes"] == "B2 D"
 
 
+# a MyJPJ app screenshot of the licence, upright in the app's Profile page: the phone's bar, the app's own lines
+# (the holder's name, nationality and number, its tabs) above the card and its buttons below it
+MYJPJ_TOP = [_at("12:45", 40, 10, 20), _at("87", 960, 10, 20), _at("Profile", 40, 60),
+             _at("ARJUNA DEVAN KUMAR A/L MANIKAM RAJAN", 40, 110), _at("Malaysian |880412-14-5523", 40, 145, 20),
+             _at("Refresh", 40, 180, 20), _at("Last generated on 01-12-2026", 40, 210, 18),
+             _at("Driving Licence Vehicle", 40, 250), _at("Competent Driving Licence Vocational Licence", 40, 290)]
+MYJPJ_FOOT = [_at("EFFECTIVE", 60, 880), _at("Valid Period: 15/03/2024 until 14/03/2029", 60, 920, 20),
+              _at("Please visit the JPJ branch to update your photo (if necessary)", 60, 955, 18), _at("FULLSCREEN", 60, 1010),
+              _at("SHOW QR BACK", 400, 1010), _at("VIEW", 60, 1040), _at("1", 980, 1100, 18),
+              _at("HOME INBOX DIRECTORY PROFILE", 40, 1150, 18)]
+MYJPJ = MYJPJ_TOP + [
+    _at("LESEN MEMANDU MALAYSIA", 60, 370), _at("DRIVINGLICENCE", 60, 400, 20), _at("MY", 900, 380),
+    _at("ARJUNA DEVAN KUMAR A/L", 330, 450), _at("MANIKAM RAJAN", 330, 480),
+    _at("No. Pengenalan / Identity No.", 330, 525, 14), _at("Tarikh Lahir / Date Of Birth", 700, 525, 14),
+    _at("880412145523", 330, 545, 22), _at("12/04/1988", 700, 545, 22),
+    _at("Warganegara / Nationality", 330, 585, 14), _at("Kelas / Class", 700, 585, 14),
+    _at("MALAYSIA", 330, 605, 22), _at("A", 700, 605, 22),
+    _at("Tempoh / Validity", 330, 645, 14), _at("15/03/2024-14/03/2029", 330, 665, 22),
+    _at("Alamat / Address", 330, 705, 14), _at("NO 12, JALAN MAWAR", 330, 725, 22), _at("3/5A, TMN SERI INDAH", 330, 752, 22),
+    _at("81200 JOHOR BAHRU", 330, 779, 22), _at("JOHOR", 330, 806, 22)] + MYJPJ_FOOT
+
+
+def test_a_myjpj_screenshot_of_the_licence_reads_the_card_and_not_the_app():
+    from datetime import date
+    from app import licence
+    out = licence.parse([{"page": 1, "width": 1080, "lines": MYJPJ}], today=date(2026, 12, 1))
+    f = out["fields"]
+    assert out["kind"] == "driving_licence" and f["holder_name"] == "ARJUNA DEVAN KUMAR A/L MANIKAM RAJAN"
+    assert (f["id_number"], f["nationality"], f["classes"]) == ("880412145523", "MALAYSIA", "A")
+    assert (f["issue_date"], f["expiry_date"], f["date_of_birth"]) == ("2024-03-15", "2029-03-14", "1988-04-12")
+    assert f["address"] == "NO 12, JALAN MAWAR, 3/5A, TMN SERI INDAH, 81200 JOHOR BAHRU, JOHOR"
+    assert licence.card_kind(MYJPJ) == "driving_licence"
+    # the app on its Vocational Licence tab: the tab line naming the driving licence does not make the card one
+    shifted = [dict(ln, box=[[x, y + 300] for x, y in ln["box"]]) for ln in VOCATIONAL]
+    out = licence.parse([{"page": 1, "width": 1080, "lines": MYJPJ_TOP + shifted + MYJPJ_FOOT}], today=date(2024, 1, 1))
+    f = out["fields"]
+    assert out["kind"] == "vocational_licence" and (f["holder_name"], f["id_number"]) == ("RAVI A/L MUTHU", "900716055765")
+    assert f["licence_types"] == "PSV, GDL"
+
+
+def test_a_myjpj_licence_turned_on_its_side_leaves_the_phones_battery_out_of_the_address():
+    from app import licence
+    # the fullscreen view turns the card: the phone's clock and battery then stand along one side
+    lines = DRIVING + [_at("Fullscreen View Licence", 240, 20), _at("12:45", 1100, 40, 20), _at("87", 1100, 515, 20),
+                       _at("SHOW QR FRONT", 400, 600)]
+    f = licence.parse([{"page": 1, "width": 1136, "lines": lines}])["fields"]
+    assert f["address"] == "43 JALAN SHAIK MADAR, 11500 AYER ITAM, PULAU PINANG"
+    assert f["holder_name"] == "LIM AH KOW BIN ABDULLAH" and f["classes"] == "B2 D"
+
+
 def test_a_vocational_licence_is_read_when_its_labels_are_misread():
     from app import licence
     # as real cards come out: the small labels garbled, the number glued to its label, the type unread
