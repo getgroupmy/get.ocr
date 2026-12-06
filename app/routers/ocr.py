@@ -14,10 +14,10 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import extract, hints, service, storage
+from .. import authenticity, extract, hints, service, storage
 from ..auth import require_client
 from ..config import get_settings
-from ..db import ApiClient, Correction, DocumentRecord, Job, get_db
+from ..db import ApiClient, AuthenticityCheck, Correction, DocumentRecord, Job, get_db
 from ..errors import ApiError, RequestTooLarge
 
 router = APIRouter(prefix="/v1", tags=["ocr"])
@@ -109,15 +109,18 @@ _NAMES_TEXT = 2000  # characters in one value of such an option: far more than e
 _NAMES = 200        # names in one such option, before any is looked up
 
 
-async def read_fields(request: Request, not_here=()) -> tuple[bytes, dict]:  # noqa: ANN001
+async def read_fields(request: Request, not_here=(), unlock: bool = True,  # noqa: ANN001
+                      at_least_mb: int = 0) -> tuple[bytes, dict]:
     """(the uploaded file ready to be read, every other option as it was sent), from a multipart form
     or a JSON body with the file in base64. An option that is read as text may be a number in JSON,
     and is then the text it would be in a form; a list, an object or true in its place is refused.
     A protected PDF is opened here with its password, so neither the file as it was sent nor the
     password is among the options or goes any further. An option named in `not_here` is not
-    checked for one value here: the call refuses it itself, with what to send instead."""
-    limit = get_settings().max_upload_bytes
-    too_large = ApiError(413, "too_large", f"the file is larger than {get_settings().max_upload_mb} MB")
+    checked for one value here: the call refuses it itself, with what to send instead. `unlock` False:
+    the file is taken exactly as sent, and a pdf_password is refused. `at_least_mb`: the call takes
+    files at least this large, whatever the service's own limit."""
+    limit = max(get_settings().max_upload_bytes, at_least_mb * 1024 * 1024)
+    too_large = ApiError(413, "too_large", f"the file is larger than {limit // (1024 * 1024)} MB")
     ctype = request.headers.get("content-type", "").lower()
     is_json = ctype.startswith("application/json")
     declared = request.headers.get("content-length", "")
@@ -177,6 +180,8 @@ async def read_fields(request: Request, not_here=()) -> tuple[bytes, dict]:  # n
         raise too_large
     if not data:
         raise ApiError(422, "bad_request", "the file is empty")
+    if password and not unlock:
+        raise ApiError(422, "bad_request", "this call takes the file exactly as it was uploaded: leave pdf_password out")
     if password:  # used here once to open the file; it is not kept with the job or written anywhere
         from ..documents import unlock
         data = await run_in_threadpool(unlock, data, str(password)[:200])
@@ -665,3 +670,57 @@ def delete_job(job_id: str, client: ApiClient = Depends(require_client), db: Ses
         db.delete(row)  # the lines the job left in the record of documents read go with it
     db.delete(job)
     return Response(status_code=204)
+
+
+_AUTH_BODY = {
+    "requestBody": {"required": True, "content": {
+        "multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {
+            "file": {"type": "string", "format": "binary",
+                     "description": "The file as the driver uploaded it (JPEG, PNG, HEIC, WebP or PDF), at least up to "
+                                    "15 MB. input_sha256 in the answer is the hash of exactly these bytes"},
+            "document_type": {"type": "string", "enum": list(authenticity.DOCUMENT_TYPES),
+                              "description": "What the picture should be. Any other value is refused (422)"},
+            "side": {"type": "string", "description": "front, back, page-N, photo-front, photo-back, photo-left or "
+                                                      "photo-right. Any other value is refused (422)"},
+        }}},
+    }},
+}
+
+
+@router.post("/authenticity/check", openapi_extra=_AUTH_BODY, summary="Look for signs that a document picture was altered")
+async def authenticity_check(request: Request, client: ApiClient = Depends(require_client),
+                             db: Session = Depends(get_db)):
+    """Classical image forensics on a driver's document picture, vehicle photo or PDF, all of it on this
+    server: a region copied within the picture (`copy_move`), a patch carrying another JPEG compression
+    (`recompressed_regions`), a region whose noise differs sharply where one of those is found (`splice`),
+    a photo of a screen or a screenshot that is not the MyJPJ app's (`screen_capture`), an editor's name
+    or impossible dates in the file's metadata (`metadata_inconsistent`), a picture too small or too
+    blurred to judge (`low_quality`), or a file that is not a picture or PDF (`unsupported_file`).
+    `ai_generated`, `ai_edited` and `text_altered` are listed with result "skip": not judged yet.
+
+    `status` is `suspicious` (action `resubmit`) on any high-severity reason, else `inconclusive`
+    (`review`; `resubmit` for low_quality; `retry` for a temporary problem), else `clear` (`continue`).
+    `screen_capture` (a screenshot or a photo of a screen) and `metadata_inconsistent` are informational
+    (low) and never change the status on their own. An empty `document_type` or `side` is taken as not
+    sent. `clear` says nothing was found, never that the document is genuine. Nothing of the picture or its
+    text is stored: one line per call keeps the status, the reason codes and the file's hash."""
+    data, fields = await read_fields(request, unlock=False, at_least_mb=authenticity.MIN_UPLOAD_MB)
+    document_type = authenticity.clean_document_type(fields.get("document_type"))
+    side = authenticity.clean_side(fields.get("side"))
+    result = await run_in_threadpool(authenticity.check, data, document_type, side, get_settings().sync_max_pages,
+                                     authenticity.ocr_lines)
+    ms = result.pop("_duration_ms", 0)
+    pages = len({c["page"] for c in result["checks"]})
+    codes = [r["code"] for r in result["reasons"]]
+    failed = "unsupported_file" in codes or result["recommended_action"] == "retry"
+    service.record_usage(db, client.id, "authcheck", not failed, 0 if failed else pages, len(data), ms)
+    db.add(AuthenticityCheck(check_id=result["check_id"], client_id=client.id, input_sha256=result["input_sha256"],
+                             document_type=document_type, side=side, status=result["status"],
+                             reasons=",".join(sorted(set(codes)))[:300], policy_version=result["policy_version"],
+                             duration_ms=ms))
+    try:
+        db.commit()  # before the answer leaves
+    except Exception as exc:  # noqa: BLE001 - keeping the count and the line never fails a check
+        db.rollback()
+        service.log.warning("the usage count and the line of an authenticity check were not kept: %s", type(exc).__name__)
+    return result

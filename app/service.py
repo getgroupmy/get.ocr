@@ -16,7 +16,8 @@ from sqlalchemy.orm import Session
 
 from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, orders, scripts, signatures, storage, vision, webhooks
 from .config import get_settings
-from .db import ApiClient, Correction, DocumentRecord, Job, Route, Seen, Usage, session_scope, utcnow
+from .db import (ApiClient, AuthenticityCheck, Correction, DocumentRecord, Job, Route, Seen, Usage, session_scope,
+                 utcnow)
 from .documents import Document, parse_pages
 from .errors import ApiError
 
@@ -697,11 +698,12 @@ def _work() -> None:
 
 def housekeeping() -> None:
     """Delete stored results once the retention period is over, and old lines of the record of
-    documents read when a time is set for them."""
+    documents read (and of the authenticity checks) when a time is set for them."""
     kept = get_settings().record_days
     if kept > 0:
         with session_scope() as db:
             db.execute(delete(DocumentRecord).where(DocumentRecord.at < utcnow() - timedelta(days=kept)))
+            db.execute(delete(AuthenticityCheck).where(AuthenticityCheck.at < utcnow() - timedelta(days=kept)))
     days = get_settings().retention_days
     if days <= 0:
         return

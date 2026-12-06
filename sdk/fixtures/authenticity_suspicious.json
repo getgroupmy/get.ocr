@@ -1,0 +1,82 @@
+{
+  "schema_version": "1",
+  "check_id": "auth_7b1e9d0c3a5f4b2e8d6c4a2b0e9f8d71",
+  "input_sha256": "e04232b2a47ab53267546b8e9fd98cd8b20e845ad2fb87c324d9d418cc0764a2",
+  "status": "suspicious",
+  "recommended_action": "resubmit",
+  "reasons": [
+    {
+      "code": "copy_move",
+      "severity": "high",
+      "page": 1
+    }
+  ],
+  "checks": [
+    {
+      "name": "low_quality",
+      "result": "pass",
+      "score": 0.046,
+      "page": 1
+    },
+    {
+      "name": "metadata_inconsistent",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "screen_capture",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "copy_move",
+      "result": "flag",
+      "score": 0.719,
+      "page": 1
+    },
+    {
+      "name": "recompressed_regions",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "splice",
+      "result": "pass",
+      "score": 0.25,
+      "page": 1
+    },
+    {
+      "name": "ai_generated",
+      "result": "skip",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "ai_edited",
+      "result": "skip",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "text_altered",
+      "result": "skip",
+      "score": 0.0,
+      "page": 1
+    }
+  ],
+  "model_versions": {
+    "low_quality": "laplacian-2",
+    "metadata_inconsistent": "exif-2",
+    "screen_capture": "moire-1",
+    "copy_move": "orb-noise-1",
+    "recompressed_regions": "bag-3",
+    "splice": "noise-1",
+    "ai_generated": "reserved-0",
+    "ai_edited": "reserved-0",
+    "text_altered": "reserved-0"
+  },
+  "policy_version": "2026-12-06.3"
+}
