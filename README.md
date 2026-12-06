@@ -1444,8 +1444,8 @@ pictures, editor EXIF and a stale thumbnail. These are synthetic pictures: shado
 thresholds meet real ones.
 
 **Time per page** (this server's test machine, 4 CPUs, 2 threads for the maths): a 3000x4000 JPEG
-photo about 0.8 s, a 1200x1600 JPEG about 0.26 s, a scanned PDF page about 0.43 s, a born-digital PDF
-page about 1 ms. A screenshot read for the MyJPJ test about 1.4 s (one OCR reading).
+photo about 0.8 s, a 1200x1600 JPEG about 0.23 s, a scanned PDF page about 0.41 s, a born-digital PDF
+page about 1 ms. A screenshot read for the MyJPJ test about 1.3 s (one OCR reading).
 
 **What is kept.** Nothing of the picture or of its text. One line in the usage counts (kind
 `authcheck`) and one in the table `authenticity_checks`: the check id, the client, the time, the
