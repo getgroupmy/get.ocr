@@ -700,7 +700,9 @@ async def authenticity_check(request: Request, client: ApiClient = Depends(requi
 
     `status` is `suspicious` (action `resubmit`) on any high-severity reason, else `inconclusive`
     (`review`; `resubmit` for low_quality; `retry` for a temporary problem), else `clear` (`continue`).
-    `clear` says nothing was found, never that the document is genuine. Nothing of the picture or its
+    `screen_capture` (a screenshot or a photo of a screen) and `metadata_inconsistent` are informational
+    (low) and never change the status on their own. An empty `document_type` or `side` is taken as not
+    sent. `clear` says nothing was found, never that the document is genuine. Nothing of the picture or its
     text is stored: one line per call keeps the status, the reason codes and the file's hash."""
     data, fields = await read_fields(request, unlock=False, at_least_mb=authenticity.MIN_UPLOAD_MB)
     document_type = authenticity.clean_document_type(fields.get("document_type"))

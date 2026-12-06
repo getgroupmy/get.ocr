@@ -1386,6 +1386,8 @@ curl -H "X-API-Key: $KEY" -F file=@licence.jpg -F document_type=driving_licence 
   `vehicle_photo`, `other`. Any other value: 422 `bad_request`.
 - `side` (optional): `front`, `back`, `page-N`, `photo-front`, `photo-back`, `photo-left`,
   `photo-right`. Any other value: 422 `bad_request`.
+- An empty `document_type` or `side` (a form field sent with no value, as many HTTP clients do for
+  an unset one) is taken as not sent, not refused. Values are exact: `MyKad` is a 422.
 
 ```json
 {
@@ -1397,7 +1399,7 @@ curl -H "X-API-Key: $KEY" -F file=@licence.jpg -F document_type=driving_licence 
   "reasons": [{"code": "copy_move", "severity": "high", "page": 1}],
   "checks": [{"name": "copy_move", "result": "flag", "score": 1.0, "page": 1}, "... one per check and page"],
   "model_versions": {"copy_move": "orb-noise-1", "...": "..."},
-  "policy_version": "2026-12-06.1"
+  "policy_version": "2026-12-06.2"
 }
 ```
 
@@ -1406,18 +1408,21 @@ client has `authenticityCheck(file, {documentType, side})`, which throws on an u
 
 **The status.** Any high-severity reason: `suspicious`, action `resubmit`. Otherwise `inconclusive`:
 `unsupported_file` (action `review`), `low_quality` (action `resubmit`: the driver retakes it), a
-photo of a screen (`review`), a check that failed with an error (`review`), or a temporary problem
-such as running out of time or memory (`retry`). Otherwise `clear`, action `continue`.
-`metadata_inconsistent` and a screenshot that is not the MyJPJ app's never change the status.
-What a photo of a screen does is one constant, `PHOTO_OF_SCREEN_STATUS` in `app/authenticity.py`
-(`inconclusive` now; `suspicious` would send the driver to resubmit).
+check that failed with an error (`review`), or a temporary problem such as running out of time or
+memory (`retry`). Otherwise `clear`, action `continue`. `suspicious` comes only from signs of
+alteration (`copy_move`, `recompressed_regions`, `splice`). `screen_capture` (a screenshot, MyJPJ
+or not, or a photo of a screen) and `metadata_inconsistent` are informational, severity `low`, and
+never change the status on their own: when they are the only reasons the answer is `clear` /
+`continue` (the owner's decision). What a photo of a screen does is one constant,
+`PHOTO_OF_SCREEN_STATUS` in `app/authenticity.py` (`clear` now; `inconclusive` would make it
+`review` with severity `medium`, `suspicious` would send the driver to resubmit).
 
 | Code | Severity | What it means |
 |---|---|---|
 | `copy_move` | high | A region of the picture copied elsewhere in it: keypoints (ORB) that match other keypoints under one move, over a region of some size, **confirmed by the copy carrying the same camera noise as its source**. A word, crest or table row printed twice matches in shape but each print has its own noise, so it is not flagged; a picture with no noise at all (a screenshot, a drawn page) is never flagged. |
-| `recompressed_regions` | high | JPEG only: one compact region carries the 8x8 block grid of another JPEG compression, at another offset than the file's own, that the rest of the picture does not have (a patch pasted in from another JPEG). A crop and a re-save of the whole picture leaves the earlier grid everywhere and is not flagged; neither are text edges (each tile is judged by its median run). |
+| `recompressed_regions` | high | JPEG only: one compact region carries the 8x8 block grid of another JPEG compression, at another offset than the file's own, that the rest of the picture does not have (a patch pasted in from another JPEG). A crop and a re-save of the whole picture leaves the earlier grid everywhere and is not flagged; neither are text edges (each tile is judged by its median run). A grid one pixel off the file's own (offset 1 or 7) counts only when the same place shows a foreign grid both across and down: one way only, it is the file's own compression on lines of print (a card photo cropped by a pixel and re-saved, or re-saved at quality 70, showed it over its text). |
 | `splice` | high | Only where clear: a region already flagged by one of the two above whose noise level differs from the ring around it by 2 times or more. Never given alone. |
-| `screen_capture` | medium or low | Medium: a photo of a screen (a sharp colour moire wave over the whole picture). Low, informational: a phone screenshot (a phone screen's width and shape, a flat status bar, no camera EXIF) that is not the MyJPJ app's. A screenshot of the MyJPJ app (e-VOC, licence) passes; it is told by reading the screenshot once with this service's own reader, only for a picture shaped like a screenshot. |
+| `screen_capture` | low | Informational: a photo of a screen (a sharp colour moire wave over the whole picture), or a phone screenshot (a phone screen's width and shape, a flat status bar, no camera EXIF) that is not the MyJPJ app's. A screenshot of the MyJPJ app (e-VOC, licence) passes; it is told by reading the screenshot once with this service's own reader, only for a picture shaped like a screenshot. |
 | `metadata_inconsistent` | low | Informational: an image editor named in EXIF Software, XMP or a PDF's producer, a picture taken after it was last changed or dated in the future, a PDF modified before it was made, or an EXIF thumbnail that shows another picture. Phone camera apps and screenshots are normal. |
 | `low_quality` | medium | Shortest side under 600 pixels (480 for `vehicle_photo`), or too blurred (variance of the Laplacian under 60 on a copy 1000 pixels long). The pixel checks are not run on such a picture. |
 | `unsupported_file` | medium | Not an image or PDF this service can open, or a protected PDF. |
@@ -1426,6 +1431,13 @@ What a photo of a screen does is one constant, `PHOTO_OF_SCREEN_STATUS` in `app/
 **Scores.** Each check's `score` is between 0 and 1 and is 0.5 at its threshold (higher is stronger
 evidence, or for `low_quality` a worse picture); a flag needs the check's own rules, not only the
 score. Every threshold is a named constant at the top of `app/authenticity.py`.
+
+**Large pictures.** Pictures are checked at up to 25 M pixels (`MAX_PIXELS`: a 24 MP photo whole). A
+larger JPEG is decoded straight at a half, a quarter or an eighth of its size (quick, and small in
+memory); its pixels are then no longer its own 8x8 blocks, so `recompressed_regions` is `skip` for it.
+Any other picture over 25 M pixels, and a JPEG over 160 M pixels, is `unsupported_file`. An EXIF
+thumbnail is compared with the picture only when it is at most 640 pixels a side (cameras write about
+160): a larger one is not decoded at all.
 
 **PDFs** are rendered page by page as `/v1/ocr` renders them (200 dpi) and up to the pages a sync call
 reads (`OCR_SYNC_MAX_PAGES`, 5 by default); each check is listed for each page, and each reason
@@ -1438,14 +1450,27 @@ text, a fine guilloche background, the same crest twice and a table of repeated 
 noise, tilt, uneven light and blur; the benign edits (crop, 90 and 3 degree rotation, resizing,
 brightness, contrast, phone-style HDR, one re-save at 85, a q70 photo cropped and re-saved, PNG, a
 vehicle photo with a tiled wall) and each forgery, at 1200x1600 (12 seeds) and 3000x4000: no benign
-picture was flagged. Caught: a copied region (all seeds), a pasted patch from a JPEG saved at quality
-50, 60 or 70 (not 80: too close to the final 90 to tell), a colour-moire screen photo, tiny and blurred
-pictures, editor EXIF and a stale thumbnail. These are synthetic pictures: shadow mode is how the
-thresholds meet real ones.
+picture was flagged. Also clear: a phone-pipeline photo (Bayer demosaic, denoising, sharpening) of a
+small card on a plain table, cropped by 1 to 7 pixels and re-saved at 85, cropped to the card and
+re-saved at 90, or re-saved at the same size at 70 or 80 (WhatsApp-style), at 1600x1200 and
+4000x3000. Caught: a copied region of textured content such as a block of the page with its print
+and guilloche (all seeds), a pasted patch from a JPEG saved at quality 50, 60 or 70 (not 80: too
+close to the final 90 to tell), a colour-moire screen photo, tiny and blurred pictures, editor EXIF
+and a stale thumbnail.
+
+**Known misses** (it gives up rather than guess): a single line of text copied onto another field
+(the matched keypoints span only the line's height, and a text line holds almost no flat paper on
+which the copy's noise could be confirmed); a low-texture block (a smooth portrait) copied within the
+picture (too few keypoints); a pasted patch whose grid is one pixel off the picture's own one way and
+aligned the other (shifted by 0 and 1 pixels), and sometimes one off both ways; any forgery that was
+then resized (a WhatsApp-style resize to 1600 pixels hides a pasted patch: the grids are gone), or
+re-saved close to its last quality. These are synthetic pictures: shadow mode is how the thresholds
+meet real ones.
 
 **Time per page** (this server's test machine, 4 CPUs, 2 threads for the maths): a 3000x4000 JPEG
-photo about 0.8 s, a 1200x1600 JPEG about 0.23 s, a scanned PDF page about 0.41 s, a born-digital PDF
-page about 1 ms. A screenshot read for the MyJPJ test about 1.3 s (one OCR reading).
+photo about 0.7 s (about 0.3 GB at its peak), a 1200x1600 JPEG about 0.24 s, a 6000x4000 (24 MP) JPEG
+about 1.3 s (0.6 GB), an 8000x6000 (48 MP) JPEG about 0.35 s (decoded at half size), a scanned PDF page
+about 0.22 s, a born-digital PDF page about 1 ms. A screenshot read for the MyJPJ test about 1.3 s (one OCR reading).
 
 **What is kept.** Nothing of the picture or of its text. One line in the usage counts (kind
 `authcheck`) and one in the table `authenticity_checks`: the check id, the client, the time, the

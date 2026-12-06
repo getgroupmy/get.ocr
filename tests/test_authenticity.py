@@ -4,6 +4,7 @@ import hashlib
 import json
 import pathlib
 
+import numpy as np
 import pytest
 
 from app import authenticity as A
@@ -69,6 +70,19 @@ def test_one_resave_a_png_and_an_earlier_low_quality_crop_stay_clear(page):
     photo, _, decoded = page
     for data in (S.jpeg(decoded, 85), S.png(decoded), S.jpeg(S.document(1200, 1600, 3), 90),
                  S.jpeg(S.benign(S.decode(S.jpeg(photo, 70)), "crop"), 90)):
+        r = check(data)
+        assert (r["status"], r["reasons"]) == ("clear", [])
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_a_card_photo_cropped_by_a_pixel_or_resaved_lower_stays_clear(seed):
+    # a phone photo of a small card on a plain table: its text was the only place where the file's own
+    # grid, one pixel off, looked like a pasted patch's (it was "suspicious" for most such crops)
+    photo = S.decode(S.jpeg(S.card_on_table(1600, 1200, seed), 92, S.camera_exif()))
+    for oy, ox in ((1, 2), (0, 1), (1, 0), (0, 3)):
+        r = check(S.jpeg(np.ascontiguousarray(photo[oy:, ox:]), 85))
+        assert (r["status"], r["reasons"]) == ("clear", []), (oy, ox)
+    for data in (S.jpeg(photo, 70), S.jpeg(np.ascontiguousarray(photo[250:950, 250:1350]), 90)):
         r = check(data)
         assert (r["status"], r["reasons"]) == ("clear", [])
 
@@ -140,13 +154,21 @@ def test_the_myjpj_app_is_told_by_the_services_own_reader(client, api_key, need_
     assert (body["status"], body["reasons"]) == ("clear", [])
 
 
-def test_a_photo_of_a_screen_is_screen_capture(monkeypatch):
+def test_a_photo_of_a_screen_is_screen_capture_and_alone_still_clear(client, api_key, monkeypatch):
+    # the owner's decision: a screenshot or a photo of a screen never changes the status on its own
     data = S.jpeg(S.screen_photo(S.document(1200, 1600, 4), 4), 92, S.camera_exif())
-    r = check(data, "driving_licence")
-    assert (r["status"], r["recommended_action"]) == ("inconclusive", "review")
-    assert r["reasons"] == [{"code": "screen_capture", "severity": "medium", "page": 1}]
-    monkeypatch.setattr(A, "PHOTO_OF_SCREEN_STATUS", "suspicious")  # the one constant the owner may change
-    assert (check(data)["status"], check(data)["recommended_action"]) == ("suspicious", "resubmit")
+    body = post(client, api_key, data, document_type="driving_licence").json()
+    assert (body["status"], body["recommended_action"]) == ("clear", "continue")
+    assert body["reasons"] == [{"code": "screen_capture", "severity": "low", "page": 1}]
+    for seed in (0, 1):
+        r = check(S.jpeg(S.screen_photo(S.document(1200, 1600, seed), seed), 92, S.camera_exif()), "mykad")
+        assert (r["status"], r["recommended_action"], codes(r)) == ("clear", "continue", ["screen_capture"])
+    monkeypatch.setattr(A, "PHOTO_OF_SCREEN_STATUS", "inconclusive")  # the one constant the owner may change
+    r = check(data)
+    assert (r["status"], r["recommended_action"], r["reasons"][0]["severity"]) == ("inconclusive", "review", "medium")
+    monkeypatch.setattr(A, "PHOTO_OF_SCREEN_STATUS", "suspicious")
+    r = check(data)
+    assert (r["status"], r["recommended_action"], r["reasons"][0]["severity"]) == ("suspicious", "resubmit", "high")
 
 
 def test_an_editors_name_in_exif_is_metadata_only_and_still_clear(page):
@@ -157,6 +179,48 @@ def test_an_editors_name_in_exif_is_metadata_only_and_still_clear(page):
     assert codes(check(S.jpeg(photo, 92, later))) == ["metadata_inconsistent"]
     edited = S.jpeg(S.copy_move(photo), 92, S.camera_exif(thumbnail=S.thumbnail_of(photo)))  # the old thumbnail kept
     assert codes(check(edited)) == ["copy_move", "metadata_inconsistent"]
+
+
+def test_a_huge_exif_thumbnail_is_not_decoded(page):
+    # a few kilobytes of PNG can declare a picture of 80 M pixels: it is never decoded, nor compared
+    import io
+    from PIL import Image
+    photo, _, _ = page
+    b = io.BytesIO()
+    Image.new("L", (8900, 8900), 128).save(b, "PNG", optimize=True)
+    assert len(b.getvalue()) < 200_000
+    gray = np.asarray(Image.fromarray(photo).convert("L"))
+    opened = []
+    real_convert = Image.Image.convert
+
+    def convert(self, *a, **k):  # noqa: ANN001, ANN002, ANN003
+        opened.append(self.size)
+        return real_convert(self, *a, **k)
+    import unittest.mock
+    with unittest.mock.patch.object(Image.Image, "convert", convert):
+        assert A._thumbnail_differs(b.getvalue(), gray) is None
+    assert (8900, 8900) not in opened
+    out = io.BytesIO()  # a PNG: a JPEG's EXIF is held to 64 KB
+    Image.fromarray(photo).save(out, "PNG", exif=S.camera_exif(thumbnail=b.getvalue()))
+    assert A._image_meta(Image.open(io.BytesIO(out.getvalue()))).thumbnail == b.getvalue()
+    r = check(out.getvalue())
+    assert (r["status"], r["reasons"]) == ("clear", [])
+    # a thumbnail larger than the picture is compared at the picture's size, never the picture enlarged
+    small = S.decode(S.jpeg(photo[::6, ::6].copy(), 92))
+    assert A._thumbnail_differs(S.thumbnail_of(photo, 400), np.asarray(Image.fromarray(small).convert("L"))) is False
+
+
+def test_a_large_picture_is_checked_smaller_or_refused(monkeypatch, page):
+    photo, original, _ = page
+    monkeypatch.setattr(A, "MAX_PIXELS", 1_000_000)  # the page photo is 1.92 M pixels
+    r = check(original)
+    looked = {c["name"]: c["result"] for c in r["checks"]}
+    assert (r["status"], r["reasons"]) == ("clear", [])
+    assert looked["recompressed_regions"] == "skip" and looked["copy_move"] == "pass"  # a JPEG: decoded at half size
+    meta, pictures, _ = A._open(original, 1, 1e18)
+    assert next(pictures).rgb.shape[:2] == (800, 600)
+    r = check(S.png(photo))  # any other picture that large
+    assert (r["status"], r["recommended_action"], codes(r)) == ("inconclusive", "review", ["unsupported_file"])
 
 
 def test_pdf_pages_are_checked_and_a_born_digital_page_skips_the_camera_checks(client, api_key, page):
@@ -178,6 +242,10 @@ def test_bad_document_type_or_side_is_refused_and_a_key_is_needed(client, api_ke
         r = post(client, api_key, original, **form)
         assert r.status_code == 422 and r.json()["error"] == "bad_request", form
     assert post(client, api_key, original, side="page-12", document_type="other").status_code == 200
+    r = post(client, api_key, original, document_type="MyKad")
+    assert r.status_code == 422 and r.json()["error"] == "bad_request"
+    # an empty field is what many clients send for an unset one: taken as not sent (README says so)
+    assert post(client, api_key, original, document_type="", side="").status_code == 200
     for headers in ({}, {"X-API-Key": "ok_wrong"}):
         r = client.post("/v1/authenticity/check", files={"file": ("a.jpg", original, "image/jpeg")}, headers=headers)
         assert r.status_code == 401

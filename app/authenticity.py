@@ -28,7 +28,7 @@ log = logging.getLogger("ocr.authenticity")
 
 # --- the contract ------------------------------------------------------------------------------
 SCHEMA_VERSION = "1"
-POLICY_VERSION = "2026-12-06.1"
+POLICY_VERSION = "2026-12-06.2"
 DOCUMENT_TYPES = ("mykad", "passport", "driving_licence", "vocational_licence", "vehicle_registration", "road_tax",
                   "motor_insurance", "driver_permit", "driver_card", "vehicle_inspection", "ssm_certificate",
                   "bank_letter", "authorisation_letter", "certificate", "vehicle_photo", "other")
@@ -40,18 +40,23 @@ REASON_CODES = ("ai_generated", "ai_edited", "splice", "text_altered", "copy_mov
 CHECKS = ("low_quality", "metadata_inconsistent", "screen_capture", "copy_move", "recompressed_regions", "splice",
           "ai_generated", "ai_edited", "text_altered")
 RESERVED = ("ai_generated", "ai_edited", "text_altered")  # present, always "skip": not judged yet
-MODEL_VERSIONS = {"low_quality": "laplacian-1", "metadata_inconsistent": "exif-1", "screen_capture": "moire-1",
-                  "copy_move": "orb-noise-1", "recompressed_regions": "bag-1", "splice": "noise-1",
+MODEL_VERSIONS = {"low_quality": "laplacian-1", "metadata_inconsistent": "exif-2", "screen_capture": "moire-1",
+                  "copy_move": "orb-noise-1", "recompressed_regions": "bag-2", "splice": "noise-1",
                   "ai_generated": "reserved-0", "ai_edited": "reserved-0", "text_altered": "reserved-0"}
 SEVERITY = {"copy_move": "high", "recompressed_regions": "high", "splice": "high", "low_quality": "medium",
             "unsupported_file": "medium", "metadata_inconsistent": "low"}  # screen_capture: by what it found
 
 # --- policy -------------------------------------------------------------------------------------
-# What a photo of a screen (moire) makes of the answer. "inconclusive" (action "review": the owner
-# decides) for now; "suspicious" would send the driver to resubmit.
-PHOTO_OF_SCREEN_STATUS = "inconclusive"
+# What a photo of a screen (moire) makes of the answer. The owner's decision: a screenshot or a photo of
+# a screen never changes the status on its own, so "clear" (its reason is informational, severity
+# "low"). "inconclusive" would send it to review (severity "medium"), "suspicious" to resubmit ("high").
+PHOTO_OF_SCREEN_STATUS = "clear"
+_SCREEN_PHOTO_SEVERITY = {"clear": "low", "inconclusive": "medium", "suspicious": "high"}
 MIN_UPLOAD_MB = 15  # this call takes files at least this large, whatever the service's own limit
 DEADLINE_SECONDS = 40.0  # past this the answer is "inconclusive" + "retry" (a temporary problem)
+# Pictures are checked at up to this many pixels (a 24 MP photo whole). A larger JPEG is decoded at a half,
+# a quarter or an eighth of its size; any other picture larger than this is unsupported_file.
+MAX_PIXELS = 25_000_000
 
 # --- low_quality --------------------------------------------------------------------------------
 MIN_SIDE_DOCUMENT = 600  # shortest side of a picture of a document, in pixels
@@ -62,6 +67,7 @@ BLUR_MIN_SHARPNESS = 60.0  # variance of the Laplacian at BLUR_SIDE below which 
 # --- metadata_inconsistent (informational) -------------------------------------------------------
 THUMB_MIN_CORRELATION = 0.6  # the EXIF thumbnail against the picture, both at the thumbnail's size
 THUMB_MAX_CELL_DIFFERENCE = 0.4  # mean difference (in standard deviations) in any of 4x4 cells: an edit since
+THUMB_MAX_SIDE = 640  # pixels: a larger "thumbnail" is not compared (EXIF thumbnails are about 160 wide)
 
 # --- screen_capture -----------------------------------------------------------------------------
 # a screenshot: no camera EXIF, a phone screen's width and shape, and a flat status bar at the top
@@ -268,11 +274,24 @@ def _open(data: bytes, max_pages: int, deadline: float):  # noqa: ANN202
                 doc.close()
         return meta, pages(), doc.page_count
     try:
-        im = Image.open(io.BytesIO(data))
+        im = Image.open(io.BytesIO(data))  # over twice Image.MAX_IMAGE_PIXELS Pillow refuses it here
         if im.format not in documents.IMAGE_FORMATS:
             raise Unsupported()
         meta = _image_meta(im)
         jpeg = im.format in ("JPEG", "MPO") and bool(getattr(im, "quantization", None))
+        pixels = im.size[0] * im.size[1]
+        if pixels > MAX_PIXELS:
+            if not jpeg or pixels > Image.MAX_IMAGE_PIXELS * 2:
+                raise Unsupported()  # documents.py's limit (Pillow itself only warns up to twice it)
+            # a JPEG is decoded straight at a half, a quarter or an eighth of its size: quick, and small in
+            # memory; its pixels are then no longer its own 8x8 blocks (recompressed_regions is skipped)
+            factor = 2
+            while pixels > MAX_PIXELS * factor * factor and factor < 8:
+                factor *= 2
+            im.draft("RGB", (-(-im.size[0] // factor), -(-im.size[1] // factor)))
+            jpeg = False
+        if im.size[0] * im.size[1] > MAX_PIXELS:  # the draft could not shrink it enough
+            raise Unsupported()
         im.load()
         rgb = np.asarray(im.convert("RGB"))
     except Unsupported:
@@ -322,13 +341,24 @@ def _thumbnail_differs(thumb: bytes, gray: np.ndarray) -> Optional[bool]:
     import cv2
     from PIL import Image
     try:
-        t = np.asarray(Image.open(io.BytesIO(thumb)).convert("L"), dtype=np.float32)
+        im = Image.open(io.BytesIO(thumb))
+        tw, th = im.size  # before decoding it: a few kilobytes of PNG can declare a huge picture
+        if max(tw, th) > THUMB_MAX_SIDE or min(tw, th) < 32:
+            return None  # no camera writes such a thumbnail: nothing to compare
+        t = np.asarray(im.convert("L"), dtype=np.float32)
     except Exception:  # noqa: BLE001
         return None
     th, tw = t.shape
     h, w = gray.shape
-    if min(th, tw) < 32 or abs((tw / th) / (w / h) - 1) > 0.03:  # letterboxed or another shape: no comparison
+    if abs((tw / th) / (w / h) - 1) > 0.03:  # letterboxed or another shape: no comparison
         return None
+    # both at the size of the smaller, never the picture enlarged
+    scale = min(1.0, min(h / th, w / tw))
+    size = (max(int(tw * scale), 1), max(int(th * scale), 1))
+    if min(size) < 32:
+        return None
+    t = cv2.resize(t, size, interpolation=cv2.INTER_AREA) if scale < 1 else t
+    th, tw = t.shape
     main = cv2.resize(gray, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32)
     a, b = (t - t.mean()) / (t.std() + 1e-6), (main - main.mean()) / (main.std() + 1e-6)
     if float((a * b).mean()) < THUMB_MIN_CORRELATION:
@@ -435,7 +465,7 @@ def moire(rgb: np.ndarray) -> tuple[int, int]:
 
 def check_screen_capture(pic: Picture, meta: Meta, read_text: Optional[Callable]) -> Finding:
     """A screenshot of the MyJPJ app passes; any other screenshot is noted (low); a photo of a
-    screen is medium."""
+    screen is noted too, at the severity PHOTO_OF_SCREEN_STATUS gives it (low now)."""
     if pic.rgb is None:
         return _skip()
     if pic.screenshot_possible and looks_like_screenshot(pic.rgb, meta):
@@ -445,7 +475,7 @@ def check_screen_capture(pic: Picture, meta: Meta, read_text: Optional[Callable]
     hits, total = moire(pic.rgb)
     score = round(hits / total, 3) if total else 0.0
     if hits >= MOIRE_MIN_TILES and total and hits / total >= MOIRE_MIN_SHARE:
-        return Finding("flag", score, "medium", kind="photo_of_screen")
+        return Finding("flag", score, _SCREEN_PHOTO_SEVERITY.get(PHOTO_OF_SCREEN_STATUS, "low"), kind="photo_of_screen")
     return Finding("pass", score)
 
 
@@ -654,7 +684,7 @@ def _grid_profiles(y: np.ndarray, axis: int) -> tuple[np.ndarray, np.ndarray]:
     for k in range(_HIGH.shape[1]):  # every run at once: run x is the 8 pixels from x on
         kernel = _HIGH[:, k].reshape(1, 8) if axis == 1 else _HIGH[:, k].reshape(8, 1)
         c = cv2.filter2D(y, cv2.CV_32F, kernel, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)
-        energy += c * c
+        energy += np.multiply(c, c, out=c)
     energy = np.log1p(energy, out=energy)
     h, w = y.shape
     nty, ntx = ((h - 7) // t, w // t) if axis == 0 else (h // t, (w - 7) // t)
@@ -706,7 +736,8 @@ def check_recompressed_regions(pic: Picture) -> Finding:
     y = pic.gray.astype(np.float32)
     if min(y.shape) < 4 * BAG_TILE:
         return _skip()
-    best, where = 0.0, None
+    found: list = []  # (axis, offset, score, (x0, y0, x1, y1) in pixels)
+    t = BAG_TILE
     for axis in (1, 0):
         profile, ok = _grid_profiles(y, axis)
         usual, d, offset, sure = _foreign(profile, ok)
@@ -730,13 +761,25 @@ def check_recompressed_regions(pic: Picture) -> Finding:
                     continue  # most of the picture, or a line of print along a run boundary
                 if _drop_at(d[region], int(value)) < BAG_MIN_DROP * (BAG_NEXT_TO_OWN if value in (1, 7) else 1):
                     continue
-                score = min(1.0, 0.5 * size / BAG_MIN_CLUSTER)
-                if score > best:
-                    t = BAG_TILE
-                    best, where = score, ((bx + 1) * t, (by + 1) * t, (bx + bw) * t, (by + bh) * t)
+                found.append((axis, int(value), min(1.0, 0.5 * size / BAG_MIN_CLUSTER),
+                              ((bx + 1) * t, (by + 1) * t, (bx + bw) * t, (by + bh) * t)))
+    best, where = 0.0, None
+    for axis, value, score, box in found:
+        # A grid one pixel off the file's own, found across one way only, is most often the file's own
+        # compression on lines of print (a re-save at a lower quality, a crop by a pixel): an earlier
+        # JPEG's grid lies both ways, so the other direction must show a foreign grid over the same place.
+        # (A weaker sign the other way is not enough: a crop leaves the whole picture's earlier grid there.)
+        if value in (1, 7) and not any(a != axis and _overlap(box, b) for a, _, _, b in found):
+            continue
+        if score > best:
+            best, where = score, box
     if where is not None:
         return Finding("flag", round(best, 3), SEVERITY["recompressed_regions"], region=where)
     return Finding("pass", 0.0)
+
+
+def _overlap(a: tuple, b: tuple) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
 def _drop_at(d: np.ndarray, offset: int) -> float:
@@ -875,7 +918,7 @@ def answer(digest: str, pages: list, unsupported: bool = False, temporary: bool 
         reasons.append({"code": "unsupported_file", "severity": SEVERITY["unsupported_file"], "page": 1, "_kind": None})
     codes = {r["code"] for r in reasons}
     screen_photo = any(r["_kind"] == "photo_of_screen" for r in reasons)
-    if any(r["severity"] == "high" for r in reasons):
+    if any(r["severity"] == "high" for r in reasons) or (screen_photo and PHOTO_OF_SCREEN_STATUS == "suspicious"):
         status, action = "suspicious", "resubmit"
     elif temporary:
         status, action = "inconclusive", "retry"
@@ -883,9 +926,8 @@ def answer(digest: str, pages: list, unsupported: bool = False, temporary: bool 
         status, action = "inconclusive", "review"
     elif "low_quality" in codes:
         status, action = "inconclusive", "resubmit"
-    elif screen_photo:
-        status = PHOTO_OF_SCREEN_STATUS
-        action = "resubmit" if status == "suspicious" else "review" if status == "inconclusive" else "continue"
+    elif screen_photo and PHOTO_OF_SCREEN_STATUS == "inconclusive":
+        status, action = "inconclusive", "review"
     elif broken:
         status, action = "inconclusive", "review"
     else:

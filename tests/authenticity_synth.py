@@ -116,6 +116,39 @@ def photographed(img: np.ndarray, seed: int = 0, noise: float = 3.0, angle: floa
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def phone_camera(scene: np.ndarray, seed: int = 0, iso: float = 0.5) -> np.ndarray:
+    """A phone camera's own pipeline, crudely: a Bayer mosaic and its demosaic, noise that grows with the
+    light, colour and brightness denoising, and sharpening (which leaves a phone photo's text edges hard)."""
+    rng = np.random.default_rng(seed + 99)
+    img = cv2.GaussianBlur(scene.astype(np.float32), (0, 0), 0.7)
+    lin = (img / 255) ** 2.2
+    h, w = lin.shape[:2]
+    bayer = np.zeros((h, w), np.float32)
+    bayer[0::2, 0::2], bayer[0::2, 1::2] = lin[0::2, 0::2, 0], lin[0::2, 1::2, 1]
+    bayer[1::2, 0::2], bayer[1::2, 1::2] = lin[1::2, 0::2, 1], lin[1::2, 1::2, 2]
+    bayer += rng.normal(0, 1, bayer.shape).astype(np.float32) * np.sqrt(bayer * 0.0004 * iso + 0.00001 * iso)
+    rgb = cv2.cvtColor(np.clip(bayer * 65535, 0, 65535).astype(np.uint16), cv2.COLOR_BayerRG2RGB).astype(np.float32)
+    rgb = np.clip(rgb / 65535, 0, 1) ** (1 / 2.2) * 255
+    ycc = cv2.cvtColor(np.clip(rgb, 0, 255).astype(np.uint8), cv2.COLOR_RGB2YCrCb).astype(np.float32)
+    for c in (1, 2):
+        ycc[..., c] = cv2.GaussianBlur(ycc[..., c], (0, 0), 2.0)
+    ycc[..., 0] = cv2.bilateralFilter(np.clip(ycc[..., 0], 0, 255).astype(np.uint8), 5, 6, 3).astype(np.float32)
+    ycc[..., 0] += 0.6 * (ycc[..., 0] - cv2.GaussianBlur(ycc[..., 0], (0, 0), 1.2))
+    return cv2.cvtColor(np.clip(ycc, 0, 255).astype(np.uint8), cv2.COLOR_YCrCb2RGB)
+
+
+def card_on_table(w: int = 1600, h: int = 1200, seed: int = 0, share: float = 0.35) -> np.ndarray:
+    """A phone photo of a small made-up card on a plain table: the card, the only detail in the picture,
+    covers about `share` of it."""
+    card = document(1000, 640, seed)
+    scale = (share * w * h / (card.shape[0] * card.shape[1])) ** 0.5
+    card = cv2.resize(card, (int(card.shape[1] * scale), int(card.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+    scene = np.full((h, w, 3), 90, np.uint8)
+    y0, x0 = (h - card.shape[0]) // 2, (w - card.shape[1]) // 2
+    scene[y0:y0 + card.shape[0], x0:x0 + card.shape[1]] = card
+    return phone_camera(scene, seed)
+
+
 def jpeg(img: np.ndarray, quality: int = 92, exif: Optional[bytes] = None, subsampling: int = 2) -> bytes:
     b = io.BytesIO()
     kw = {"exif": exif} if exif else {}

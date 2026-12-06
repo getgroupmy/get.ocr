@@ -69,14 +69,14 @@
   ],
   "model_versions": {
     "low_quality": "laplacian-1",
-    "metadata_inconsistent": "exif-1",
+    "metadata_inconsistent": "exif-2",
     "screen_capture": "moire-1",
     "copy_move": "orb-noise-1",
-    "recompressed_regions": "bag-1",
+    "recompressed_regions": "bag-2",
     "splice": "noise-1",
     "ai_generated": "reserved-0",
     "ai_edited": "reserved-0",
     "text_altered": "reserved-0"
   },
-  "policy_version": "2026-12-06.1"
+  "policy_version": "2026-12-06.2"
 }

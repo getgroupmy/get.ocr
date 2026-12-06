@@ -3,10 +3,10 @@
   "check_id": "auth_c4d8e2f6a0b94c1d8e7f6a5b4c3d2e10",
   "input_sha256": "40c9d124c62c2df4ef373fceabb37165b556e5db1c6ece81be46411cb4e5c004",
   "status": "inconclusive",
-  "recommended_action": "review",
+  "recommended_action": "resubmit",
   "reasons": [
     {
-      "code": "screen_capture",
+      "code": "low_quality",
       "severity": "medium",
       "page": 1
     }
@@ -14,8 +14,8 @@
   "checks": [
     {
       "name": "low_quality",
-      "result": "pass",
-      "score": 0.093,
+      "result": "flag",
+      "score": 0.82,
       "page": 1
     },
     {
@@ -26,25 +26,25 @@
     },
     {
       "name": "screen_capture",
-      "result": "flag",
-      "score": 0.938,
+      "result": "pass",
+      "score": 0.0,
       "page": 1
     },
     {
       "name": "copy_move",
-      "result": "pass",
+      "result": "skip",
       "score": 0.0,
       "page": 1
     },
     {
       "name": "recompressed_regions",
-      "result": "pass",
+      "result": "skip",
       "score": 0.0,
       "page": 1
     },
     {
       "name": "splice",
-      "result": "pass",
+      "result": "skip",
       "score": 0.0,
       "page": 1
     },
@@ -69,14 +69,14 @@
   ],
   "model_versions": {
     "low_quality": "laplacian-1",
-    "metadata_inconsistent": "exif-1",
+    "metadata_inconsistent": "exif-2",
     "screen_capture": "moire-1",
     "copy_move": "orb-noise-1",
-    "recompressed_regions": "bag-1",
+    "recompressed_regions": "bag-2",
     "splice": "noise-1",
     "ai_generated": "reserved-0",
     "ai_edited": "reserved-0",
     "text_altered": "reserved-0"
   },
-  "policy_version": "2026-12-06.1"
+  "policy_version": "2026-12-06.2"
 }
