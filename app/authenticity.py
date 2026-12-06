@@ -130,6 +130,8 @@ BAG_MIN_SHARE = 0.6  # of all the windows with that foreign grid: the region hol
 SPLICE_TILE = 32
 SPLICE_NOISE_RATIO = 2.0  # noise inside a flagged region against the ring around it, either way
 SPLICE_MIN_TILES = 4
+SPLICE_MIN_NOISE = 0.3  # levels: one side at least this noisy
+SPLICE_EDGE = 20.0  # levels a pixel: steeper is an edge, left out of the noise level with the 2 pixels around it
 
 
 class Unsupported(Exception):
@@ -624,24 +626,30 @@ _HIGH = np.ascontiguousarray(_DCT8[5:].T).astype(np.float32)  # the three highes
 
 def _grid_profiles(y: np.ndarray, axis: int) -> tuple[np.ndarray, np.ndarray]:
     """For each window of 2x2 tiles and each of the 8 offsets of a block grid along `axis` (1: across,
-    0: down): the mean log energy of the highest frequencies of 8-pixel runs starting at that offset.
-    A JPEG compression leaves its runs poor in them; at a shifted offset a run straddles two blocks
-    and is not. Shapes (nty-1, ntx-1, 8) and, whether the window holds enough detail to tell, (nty-1, ntx-1)."""
-    if axis == 0:
-        p, ok = _grid_profiles(np.ascontiguousarray(y.T), 1)
-        return p.transpose(1, 0, 2), ok.T
+    0: down): the log energy of the highest frequencies of the 8-pixel runs starting at that offset
+    (the tile's median run, so that one straight edge of print, which a run boundary may happen to
+    meet, does not count). A JPEG compression leaves its runs poor in them; at a shifted offset a run
+    straddles two blocks and is not. Shapes (nty-1, ntx-1, 8) and, whether the window holds enough
+    detail to tell, (nty-1, ntx-1)."""
+    import cv2
     t = BAG_TILE
+    energy = np.zeros(y.shape, np.float32)
+    for k in range(_HIGH.shape[1]):  # every run at once: run x is the 8 pixels from x on
+        kernel = _HIGH[:, k].reshape(1, 8) if axis == 1 else _HIGH[:, k].reshape(8, 1)
+        c = cv2.filter2D(y, cv2.CV_32F, kernel, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)
+        energy += c * c
+    energy = np.log1p(energy, out=energy)
     h, w = y.shape
-    nty, ntx = h // t, (w - 7) // t
+    nty, ntx = ((h - 7) // t, w // t) if axis == 0 else (h // t, (w - 7) // t)
     out = np.empty((nty, ntx, 8), np.float32)
-    rows = y[: nty * t]
+    half = t * t // 8 // 2
     for o in range(8):
-        runs = rows[:, o:o + ntx * t].reshape(-1, 8)  # every run of 8 starting at this offset: run j in tile j // 4
-        c = runs @ _HIGH
-        energy = np.log1p((c * c).sum(axis=1)).reshape(nty, t, ntx, t // 8).transpose(0, 2, 1, 3)
-        energy = energy.reshape(nty, ntx, -1)  # the tile's runs: the median, so that one straight edge
-        half = energy.shape[2] // 2  # of print (which a run boundary may happen to meet) does not count
-        out[:, :, o] = np.partition(energy, half, axis=2)[:, :, half]
+        if axis == 1:  # runs from x = o, o + 8 ...: run j in tile j // 4
+            runs = energy[: nty * t, o:o + ntx * t:8].reshape(nty, t, ntx, t // 8).transpose(0, 2, 1, 3)
+        else:
+            runs = energy[o:o + nty * t:8, : ntx * t].reshape(nty, t // 8, ntx, t).transpose(0, 2, 1, 3)
+        runs = runs.reshape(nty, ntx, -1)
+        out[:, :, o] = np.partition(runs, half, axis=2)[:, :, half]
     win = (out[:-1, :-1] + out[1:, :-1] + out[:-1, 1:] + out[1:, 1:]) / 4
     return win, win.mean(axis=2) >= BAG_MIN_ACTIVITY
 
@@ -722,12 +730,16 @@ def _drop_at(d: np.ndarray, offset: int) -> float:
 
 
 def noise_map(gray: np.ndarray) -> np.ndarray:
-    """The level of the fine noise of the flat paper in each SPLICE_TILE square (NaN: too little flat)."""
+    """The level of the fine noise in each SPLICE_TILE square, away from edges (NaN: too few such pixels)."""
+    import cv2
     t = SPLICE_TILE
     h, w = gray.shape
     nty, ntx = h // t, w // t
     r = np.abs(_residual(gray))[: nty * t, : ntx * t]
-    keep = _flat(gray)[: nty * t, : ntx * t].astype(np.float32)
+    g = cv2.GaussianBlur(gray.astype(np.float32), (3, 3), 0)
+    steep = (np.abs(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)) + np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3))) / 4
+    quiet = (cv2.dilate((steep > SPLICE_EDGE).astype(np.uint8), np.ones((5, 5), np.uint8)) == 0) & (gray > 5) & (gray < 250)
+    keep = quiet[: nty * t, : ntx * t].astype(np.float32)
     s = (r * keep).reshape(nty, t, ntx, t).sum(axis=(1, 3))
     n = keep.reshape(nty, t, ntx, t).sum(axis=(1, 3))
     level = np.sqrt(np.pi / 2) / 6 * s / np.maximum(n, 1)
@@ -742,23 +754,27 @@ def check_splice(pic: Picture, regions: list) -> Finding:
         return _skip()
     if not regions:
         return Finding("pass", 0.0)
-    levels = noise_map(pic.gray)
     t = SPLICE_TILE
+    h, w = pic.gray.shape
     best = 1.0
     for x0, y0, x1, y1 in regions:
-        a0, b0 = int(np.ceil(x0 / t)), int(np.ceil(y0 / t))
-        a1, b1 = int(x1 // t), int(y1 // t)
+        # the noise of the tiles of the region and of a ring three tiles wide around it, on a crop that holds both
+        a0, b0 = int(np.ceil(max(x0, 0) / t)), int(np.ceil(max(y0, 0) / t))
+        a1, b1 = int(min(x1, w) // t), int(min(y1, h) // t)
         if a1 <= a0 or b1 <= b0:
             continue
-        inner = levels[b0:b1, a0:a1]
-        ring = levels[max(b0 - 3, 0):b1 + 3, max(a0 - 3, 0):a1 + 3].copy()
-        ring[b0 - max(b0 - 3, 0):b0 - max(b0 - 3, 0) + (b1 - b0), a0 - max(a0 - 3, 0):a0 - max(a0 - 3, 0) + (a1 - a0)] = np.nan
+        c0, d0 = max(a0 - 3, 0), max(b0 - 3, 0)
+        c1, d1 = min(a1 + 3, w // t), min(b1 + 3, h // t)
+        levels = noise_map(pic.gray[d0 * t:d1 * t, c0 * t:c1 * t])
+        inside = np.zeros(levels.shape, bool)
+        inside[b0 - d0:b1 - d0, a0 - c0:a1 - c0] = True
+        inner, ring = levels[inside], levels[~inside]
         inner, ring = inner[~np.isnan(inner)], ring[~np.isnan(ring)]
         if inner.size < SPLICE_MIN_TILES or ring.size < SPLICE_MIN_TILES:
             continue
-        a, b = float(np.median(inner)), float(np.median(ring))
-        if min(a, b) <= 0.05:
-            continue
+        a, b = max(float(np.median(inner)), 0.05), max(float(np.median(ring)), 0.05)
+        if max(a, b) < SPLICE_MIN_NOISE:
+            continue  # no noise on either side: nothing to compare
         best = max(best, a / b, b / a)
     score = round(min(1.0, 0.5 * best / SPLICE_NOISE_RATIO), 3) if best > 1 else 0.0
     if best >= SPLICE_NOISE_RATIO:
@@ -817,6 +833,9 @@ def check(data: bytes, document_type: Optional[str] = None, side: Optional[str] 
         unsupported = True
     except (Temporary, MemoryError):
         temporary = True
+    except Exception as exc:  # noqa: BLE001 - a page that cannot be rendered: inconclusive, never a 500
+        log.warning("authenticity check could not finish: %s", type(exc).__name__)
+        broken.append("open")
     if not pages:
         pages = [(1, {name: _skip() for name in CHECKS})]
     return answer(digest, pages, unsupported=unsupported, temporary=temporary, broken=bool(broken),

@@ -229,11 +229,12 @@ def copy_move(img: np.ndarray, seed: int = 0) -> np.ndarray:
     return out
 
 
-def paste_recompressed(img: np.ndarray, quality: int = 50, seed: int = 0) -> np.ndarray:
-    """A patch from another JPEG (another made-up page, saved at `quality`) pasted over the values."""
+def paste_recompressed(img: np.ndarray, quality: int = 50, seed: int = 0, digital: bool = False) -> np.ndarray:
+    """A patch from another JPEG (another made-up page, saved at `quality`) pasted over the values.
+    `digital`: the other page as a program draws it, without a camera's noise."""
     h, w = img.shape[:2]
     s = w / 1200
-    other = photographed(document(w, h, seed + 7), seed + 7, noise=2.0)
+    other = document(w, h, seed + 7) if digital else photographed(document(w, h, seed + 7), seed + 7, noise=2.0)
     donor = decode(jpeg(other, quality))
     out = img.copy()
     x0, y0, bw, bh = int(60 * s) + 3, int(400 * s) + 5, int(420 * s), int(260 * s)

@@ -141,6 +141,22 @@ class DocumentRecord(Base):
     pages: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class AuthenticityCheck(Base):
+    """One line for every POST /v1/authenticity/check, for the owner to judge the checks while they run in
+    shadow mode: the answer's status and reason codes, never the picture, its text or anything read from it."""
+    __tablename__ = "authenticity_checks"
+    check_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    client_id: Mapped[str] = mapped_column(ForeignKey("api_clients.id"), index=True)
+    at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    input_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    document_type: Mapped[Optional[str]] = mapped_column(String(40))
+    side: Mapped[Optional[str]] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), index=True)  # clear | suspicious | inconclusive
+    reasons: Mapped[str] = mapped_column(String(300), default="")  # reason codes, comma separated
+    policy_version: Mapped[str] = mapped_column(String(40))
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class AdminUser(Base):
     """A person who may use the console with a token of their own. role: admin, or viewer (may look and try, not change)."""
     __tablename__ = "admin_users"

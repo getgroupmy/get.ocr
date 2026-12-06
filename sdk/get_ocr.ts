@@ -13,6 +13,8 @@
  *     const a = await ocr.analyse(photo, { expect: ["driving_licence"] });
  *     if (a.identify.matches_expected === false) { ... }       // it says it is another paper: a.identify.label
  *     else if (a.extract?.status === "done") { ... }           // a.extract.fields; matches_expected null: not confirmed
+ *     // signs that a picture was altered (shadow mode first): suspicious -> resubmit, inconclusive -> review or retry
+ *     const auth = await ocr.authenticityCheck(photo, { documentType: "driving_licence", side: "front" });
  *
  * The reading happens on the GET OCR server, not in the app. Call it from your
  * server only: the API key must never be in a mobile or web app. A phone sends
@@ -262,6 +264,44 @@ export interface DocumentRecord {
   pages: number;
 }
 
+/** What the picture should be, for POST /v1/authenticity/check. Any other value is refused (422). */
+export type AuthenticityDocumentType =
+  | "mykad" | "passport" | "driving_licence" | "vocational_licence" | "vehicle_registration" | "road_tax"
+  | "motor_insurance" | "driver_permit" | "driver_card" | "vehicle_inspection" | "ssm_certificate" | "bank_letter"
+  | "authorisation_letter" | "certificate" | "vehicle_photo" | "other";
+
+/** Which side or page the picture is. */
+export type AuthenticitySide =
+  | "front" | "back" | `page-${number}` | "photo-front" | "photo-back" | "photo-left" | "photo-right";
+
+export type AuthenticityReasonCode =
+  | "ai_generated" | "ai_edited" | "splice" | "text_altered" | "copy_move" | "screen_capture"
+  | "recompressed_regions" | "metadata_inconsistent" | "low_quality" | "unsupported_file";
+
+export interface AuthenticityOptions {
+  documentType?: AuthenticityDocumentType;
+  side?: AuthenticitySide;
+  /** Only used as a label. */
+  filename?: string;
+  /** Give up waiting after this many milliseconds (default 90 000). */
+  timeoutMs?: number;
+}
+
+export interface AuthenticityResult {
+  schema_version: "1";
+  check_id: string;
+  /** Hex SHA-256 of exactly the bytes sent: compare it with your own. */
+  input_sha256: string;
+  /** "clear" means nothing was found, never that the document is genuine. */
+  status: "clear" | "suspicious" | "inconclusive";
+  recommended_action: "continue" | "resubmit" | "review" | "retry";
+  reasons: { code: AuthenticityReasonCode; severity: "low" | "medium" | "high"; page: number }[];
+  /** Every check, for every page checked. ai_generated, ai_edited and text_altered are "skip" for now. */
+  checks: { name: string; result: "pass" | "flag" | "skip"; score: number; page: number }[];
+  model_versions: Record<string, string>;
+  policy_version: string;
+}
+
 /** A call the server refused or could not serve. `code` is machine readable ("pdf_protected", "too_large", ...). */
 export class OcrError extends Error {
   status: number;
@@ -311,6 +351,22 @@ export class GetOcr {
     return this.post("/v1/analyse", file, options, {
       expect: options.expect?.join(","), want: options.want?.join(","), detail: options.detail, codes: options.codes,
     }) as Promise<AnalyseResult>;
+  }
+
+  /**
+   * Classical image forensics on a document picture, vehicle photo or PDF: a region copied within the picture, a
+   * patch from another JPEG, a photo of a screen, an editor's name in the metadata, a picture too poor to judge.
+   * Send the bytes exactly as uploaded. An answer with another schema_version than "1" throws (code
+   * "unknown_schema"), so that it can never be taken for a pass.
+   */
+  async authenticityCheck(file: OcrFile, options: AuthenticityOptions = {}): Promise<AuthenticityResult> {
+    const r = (await this.post("/v1/authenticity/check", file, { filename: options.filename, timeoutMs: options.timeoutMs }, {
+      document_type: options.documentType, side: options.side,
+    })) as AuthenticityResult;
+    if (!r || r.schema_version !== "1") {
+      throw new OcrError(502, "unknown_schema", "the authenticity answer has a schema_version this client does not know");
+    }
+    return r;
   }
 
   /** For a long document: answers at once with a job. The result comes by webhook, or by wait() or job(). */

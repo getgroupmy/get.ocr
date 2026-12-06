@@ -1,0 +1,76 @@
+{
+  "schema_version": "1",
+  "check_id": "auth_0f3a5c2e9b7d4e61a8c0b1d2e3f40516",
+  "input_sha256": "7f6a253703d698d25205d942ba52a2fd37e318c365f47a7162052e05bab29163",
+  "status": "clear",
+  "recommended_action": "continue",
+  "reasons": [],
+  "checks": [
+    {
+      "name": "low_quality",
+      "result": "pass",
+      "score": 0.044,
+      "page": 1
+    },
+    {
+      "name": "metadata_inconsistent",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "screen_capture",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "copy_move",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "recompressed_regions",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "splice",
+      "result": "pass",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "ai_generated",
+      "result": "skip",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "ai_edited",
+      "result": "skip",
+      "score": 0.0,
+      "page": 1
+    },
+    {
+      "name": "text_altered",
+      "result": "skip",
+      "score": 0.0,
+      "page": 1
+    }
+  ],
+  "model_versions": {
+    "low_quality": "laplacian-1",
+    "metadata_inconsistent": "exif-1",
+    "screen_capture": "moire-1",
+    "copy_move": "orb-noise-1",
+    "recompressed_regions": "bag-1",
+    "splice": "noise-1",
+    "ai_generated": "reserved-0",
+    "ai_edited": "reserved-0",
+    "text_altered": "reserved-0"
+  },
+  "policy_version": "2026-12-06.1"
+}

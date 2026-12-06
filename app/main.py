@@ -47,6 +47,14 @@ if _origins:
     app.add_middleware(CORSMiddleware, allow_origins=_origins, allow_methods=["*"], allow_headers=["*"])
 
 
+def _upload_bytes(path: str) -> int:
+    """The largest file a call takes: the service's limit, and for the authenticity check at least
+    the 15 MB GET.ride sends."""
+    from .authenticity import MIN_UPLOAD_MB
+    limit = get_settings().max_upload_bytes
+    return max(limit, MIN_UPLOAD_MB * 1024 * 1024) if path == "/v1/authenticity/check" else limit
+
+
 class _BodySizeLimitMiddleware:
     """A hard ceiling on request-body bytes, independent of Content-Length, so an upload
     sent chunked cannot stream past the limit onto disk before read_input's own
@@ -58,7 +66,7 @@ class _BodySizeLimitMiddleware:
     async def __call__(self, scope, receive, send):  # noqa: ANN001
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        limit = get_settings().max_upload_bytes * 4 // 3 + 65536  # base64 JSON is a third larger
+        limit = _upload_bytes(scope.get("path", "")) * 4 // 3 + 65536  # base64 JSON is a third larger
         total = 0
 
         async def rcv():
@@ -76,7 +84,7 @@ class _BodySizeLimitMiddleware:
 app.add_middleware(_BodySizeLimitMiddleware)
 # A file sent in a form stays in memory, as one sent in JSON does: the form parser moves a part larger than
 # this (1 MB as it comes) to a temporary file on disk, so it is set above the largest body the ceiling lets in.
-MultiPartParser.spool_max_size = get_settings().max_upload_bytes * 4 // 3 + 65536 + 1
+MultiPartParser.spool_max_size = _upload_bytes("/v1/authenticity/check") * 4 // 3 + 65536 + 1
 
 
 class _AdminStaysHome:
