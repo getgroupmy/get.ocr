@@ -103,10 +103,13 @@ CM_FLAT_SLOPE = 2.0  # levels a pixel on a copy blurred by 3 pixels: steeper is 
 CM_BAND = (0.8, 2.5)  # pixels: the blurs whose difference is the grain compared
 CM_NOISE_MIN_STD = 0.6  # levels of grain needed on both sides: a picture with none proves nothing
 CM_GROW = 48  # pixels: the matched keypoints' box is grown by this much, as the copy reaches past its keypoints
-CM_MIN_CORE_CORRELATION = 0.15  # noise correlation at the best whole-pixel move needed to look further
+CM_REACH = 8  # pixels around the estimated move searched for the exact one
+CM_MIN_CORE_CORRELATION = 0.15  # grain correlation at the best whole-pixel move needed to look further
+CM_MIN_CORE_PIXELS = 40  # ... and pixels of agreeing noise in the middle of the matched region
+CM_MIN_FLAT = 200  # flat pixels on both sides, at the least, for the noise to be compared at all
 CM_LOCAL = 15  # pixels: the square over which the noise of copy and source must agree
 CM_LOCAL_CORRELATION = 0.6
-CM_MIN_PIXELS = 1500  # flat pixels where it agrees, for a flag (score 0.5 at this number)
+CM_MIN_PIXELS = 800  # flat pixels where it agrees, for a flag (score 0.5 at this number)
 
 # --- recompressed_regions (JPEG) ----------------------------------------------------------------
 # The 8x8 block grid of an earlier JPEG compression: a patch from another JPEG pasted in brings its
@@ -482,7 +485,7 @@ def _noise_agreement(src: np.ndarray, dst: np.ndarray) -> tuple[float, int]:
     if src.shape != dst.shape or min(src.shape) < 16:
         return 0.0, 0
     keep = _flat(src) & _flat(dst)
-    if int(keep.sum()) < CM_MIN_PIXELS:
+    if int(keep.sum()) < CM_MIN_FLAT:
         return 0.0, 0
     a, b = _band(src), _band(dst)
     ka, kb = a[keep], b[keep]
@@ -497,7 +500,8 @@ def _noise_agreement(src: np.ndarray, dst: np.ndarray) -> tuple[float, int]:
     saa = cv2.boxFilter(a * a, -1, k, normalize=False)
     sbb = cv2.boxFilter(b * b, -1, k, normalize=False)
     local = sab / np.sqrt(np.maximum(saa * sbb, 1e-6))
-    agree = keep & (n >= 0.3 * CM_LOCAL * CM_LOCAL) & (local >= CM_LOCAL_CORRELATION)
+    floor = n * CM_NOISE_MIN_STD ** 2  # both sides noisy here too: a blank stretch on each side agrees in nothing
+    agree = keep & (n >= 0.3 * CM_LOCAL * CM_LOCAL) & (saa >= floor) & (sbb >= floor) & (local >= CM_LOCAL_CORRELATION)
     return corr, int(agree.sum())
 
 
@@ -575,7 +579,10 @@ def check_copy_move(pic: Picture) -> Finding:
         full[:, 2] /= scale
         angle = abs(float(np.degrees(np.arctan2(model[1, 0], model[0, 0]))))
         shift = tuple(np.median(d - s, axis=0) / scale)
-        agree = _confirm(gray, box, full, shift, scale, angle < 0.5 and abs(zoom - 1) < 0.01)
+        # an editor's copy is most often moved without turning: try the move by whole pixels first
+        agree = _confirm(gray, box, full, shift, scale, True) if angle < 2 and abs(zoom - 1) < 0.03 else 0
+        if agree < CM_MIN_PIXELS and (angle >= 0.5 or abs(zoom - 1) >= 0.01):
+            agree = max(agree, _confirm(gray, box, full, shift, scale, False))
         if agree > best:
             dx, dy = shift
             best, where = agree, (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
@@ -603,7 +610,7 @@ def _confirm(gray: np.ndarray, box: tuple, full: np.ndarray, shift: tuple, scale
         return _noise_agreement(src, dst)[1]
 
     # an editor's copy moves by whole pixels: find the exact move near the estimate, on the middle of the box
-    reach = int(np.ceil(2 / scale)) + 1
+    reach = int(np.ceil(2 / scale)) + CM_REACH
     cx, cy = int(round(shift[0])), int(round(shift[1]))
     mx, my = (x0 + x1) // 2, (y0 + y1) // 2
     a0, b0, a1, b1 = max(x0, mx - 200), max(y0, my - 200), min(x1, mx + 200), min(y1, my + 200)
@@ -615,9 +622,19 @@ def _confirm(gray: np.ndarray, box: tuple, full: np.ndarray, shift: tuple, scale
     if top < CM_MIN_CORE_CORRELATION:
         return 0
     dx, dy = cx - reach + ix, cy - reach + iy
-    if x0 + dx < 0 or y0 + dy < 0 or x1 + dx > w or y1 + dy > h:
+    if a0 + dx < 0 or b0 + dy < 0 or a1 + dx > w or b1 + dy > h:
         return 0
-    return _noise_agreement(src, gray[y0 + dy:y1 + dy, x0 + dx:x1 + dx])[1]
+    core = _noise_agreement(gray[b0:b1, a0:a1], gray[b0 + dy:b1 + dy, a0 + dx:a1 + dx])[1]
+    if core < CM_MIN_CORE_PIXELS:
+        return core  # two prints of the same thing, each with its own noise: no need to look wider
+    # the copy reaches past its keypoints: look as far again around them, wherever both sides are in the picture
+    bx0, by0, bx1, by1 = box
+    grow = max(2 * CM_GROW, bx1 - bx0, by1 - by0)
+    x0, y0 = int(max(bx0 - grow, 0, -dx)), int(max(by0 - grow, 0, -dy))
+    x1, y1 = int(min(bx1 + grow, w, w - dx)), int(min(by1 + grow, h, h - dy))
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return 0
+    return _noise_agreement(gray[y0:y1, x0:x1], gray[y0 + dy:y1 + dy, x0 + dx:x1 + dx])[1]
 
 
 _DCT8 = np.sqrt(2 / 8) * np.cos(np.pi * (2 * np.arange(8)[None, :] + 1) * np.arange(8)[:, None] / 16)
