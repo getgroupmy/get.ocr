@@ -567,3 +567,65 @@ def test_a_chassis_and_engine_number_behind_a_label_whose_stroke_was_read_as_a_d
     # "No. Chasis/No. Enjin" read as "No. Chasis 1No. Enjin", the two numbers beside it with no space at their stroke
     f = two_on_a_line("No. Chasis 1No. Enjin", "PM2BB3012SG123456/K32A12A")["fields"]
     assert (f["chassis_number"], f["engine_number"], f["make"], f["model"]) == ("PM2BB3012SG123456", "K32A12A", "PERODUA", "MYVI 1.5 AV")
+
+
+# --- the MyJPJ app's screenshots of the certificate: upright in the app's page, and turned ("fullscreen view") ---------
+ADDRESS = "NO 12 JALAN MERANTI 3, TAMAN MERANTI, 43000 KAJANG, SELANGOR, MALAYSIA"
+
+
+def test_the_app_s_buttons_under_the_certificate_and_the_phone_s_battery_are_no_registration_conditions():
+    # upright: the app's buttons under the picture, below the last condition's label
+    f = fields(evoc() + [_at("BACK", 300, 900), _at("FULLSCREEN VIEW", 300, 940)], 1600, 1000)
+    assert (f["registration_conditions"], f["owner_address"]) == (None, ADDRESS)
+    f = fields(evoc() + [_at("BACK FULLSCREEN VIEW", 300, 900), _at("Vehicle Information", 300, 940)], 1600, 1000)
+    assert f["registration_conditions"] is None
+    # turned: the status bar along the side, its battery level level with a condition's label
+    f = fields(evoc() + [_at("59", 1500, 800)], 1600, 1000)
+    assert (f["registration_conditions"], f["owner_address"]) == (None, ADDRESS)
+    # a condition in words is still read
+    f = fields(evoc() + [_at("TERTAKLUK KEPADA SYARAT KHAS", 620, 760), _at("59", 1500, 800)], 1600, 1000)
+    assert f["registration_conditions"] == "TERTAKLUK KEPADA SYARAT KHAS"
+    # a sign and digits, or a stamp's date and time, beside a condition's label are no condition either
+    for mark in ("+12", "12/03/2024 10:15", "1234"):
+        assert fields(evoc() + [_at(mark, 620, 760)], 1600, 1000)["registration_conditions"] is None, mark
+
+
+def test_the_english_sub_heading_on_the_row_of_an_address_line_does_not_take_the_line_with_it():
+    f = fields(evoc() + [_at("(VEHICLE OWNERSHIP CERTIFICATE)", 900, 280)], 1600, 1000)
+    assert (f["owner_address"], f["plate_number"], f["owner_name"]) == (ADDRESS, "WXY1234", "AHMAD BIN ALI")
+
+
+def test_the_app_s_watermark_word_in_small_letters_is_dropped_from_a_line_of_capitals():
+    lines = replaced(replaced(evoc(), "SELANGOR", "SELANGOR Di"), "AHMAD BIN ALI", "AHMAD BIN ALI MyJPJ")
+    f = fields(lines, 1600, 1000)
+    assert (f["owner_address"], f["owner_name"]) == (ADDRESS, "AHMAD BIN ALI")
+    # the watermark cut short by the photo's edge: "My" of "MyJPJ"
+    assert fields(replaced(evoc(), "SELANGOR", "SELANGOR My"), 1600, 1000)["owner_address"] == ADDRESS
+
+
+def test_an_accent_ocr_put_on_a_plain_capital_of_the_name_or_address_is_folded_away():
+    lines = replaced(replaced(evoc(), "TAMAN MERANTI", "TAMAN MÉRANTI"), "AHMAD BIN ALI", "AHMAD BIN ÀLI")
+    f = fields(lines, 1600, 1000)
+    assert (f["owner_address"], f["owner_name"]) == (ADDRESS, "AHMAD BIN ALI")
+
+
+def test_a_word_in_small_letters_that_is_no_word_of_the_app_s_watermark_is_kept():
+    # the older card: a capital OCR read small, and a word printed in small letters
+    assert fields(replaced(old_card(), "SITI BINTI OMAR", "SITl BINTI OMAR"))["owner_name"] == "SITl BINTI OMAR"
+    f = fields(replaced(replaced(old_card(), "81200 JOHOR BAHRU JOHOR", "81200 JOHOR BAhRU JOHOR"),
+                        "NO. 4 LORONG KENANGA", "No. 4 LORONG KENANGA"))
+    assert f["owner_address"] == "No. 4 LORONG KENANGA, 81200 JOHOR BAhRU JOHOR"
+    # the paper certificate: names and addresses with words in small letters
+    assert certificate(owner="MUHAMMAD bin ABDULLAH")["owner_name"] == "MUHAMMAD bin ABDULLAH"
+    assert certificate(owner="RAJU a/l MUTHU")["owner_name"] == "RAJU a/l MUTHU"
+    assert certificate(address="LOT 5 Kg BARU SUNGAI BULOH")["owner_address"] == "LOT 5 Kg BARU SUNGAI BULOH"
+    assert certificate(address="No 12 Jalan Meranti 3, 43000 KAJANG")["owner_address"] == "No 12 Jalan Meranti 3, 43000 KAJANG"
+    # the app's certificate: a company's name
+    assert fields(replaced(evoc(), "AHMAD BIN ALI", "NORTHWIND Sdn Bhd"), 1600, 1000)["owner_name"] == "NORTHWIND Sdn Bhd"
+
+
+def test_a_heading_on_a_footer_row_below_the_conditions_gives_no_condition():
+    y = [ln for ln in evoc() if ln["text"] == "Syarat Pendaftaran 3"][0]["box"][0][1] + 40
+    for other, heading in (("12/03/2024", "JABATAN PENGANGKUTAN JALAN MALAYSIA"), ("KETUA PENGARAH", "SIJIL PEMILIKAN KENDERAAN")):
+        f = fields(evoc() + [_at(other, 620, y), _at(heading, 1000, y)], 1600, 1000)
+        assert (f["registration_conditions"], f["owner_address"]) == (None, ADDRESS)
