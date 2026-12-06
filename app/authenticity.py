@@ -84,19 +84,24 @@ MOIRE_MIN_SHARE = 0.4  # of the tiles looked at
 # --- copy_move ----------------------------------------------------------------------------------
 CM_SIDE = 1600  # keypoints are found on a copy this long
 CM_FEATURES = 5000
+CM_GRID = 8  # keypoints are kept evenly over a grid of this many cells across and down
 CM_MAX_HAMMING = 40  # descriptor distance of a match, of 256 bits
 CM_RATIO = 0.7  # best match over the next best: a pattern printed many times matches many places alike
 CM_MIN_OFFSET = 0.03  # copy and source at least this share of the longer side apart
 CM_RANSAC_PX = 3.0
 CM_MIN_INLIERS = 12  # matches that agree on one move
 CM_MIN_SPAN = 24  # pixels (on the CM_SIDE copy): the matched region is at least this wide and tall
-CM_MAX_MODELS = 4
+CM_MAX_MODELS = 6
 # A printed word or logo shown twice is alike in shape but its camera noise is not; a region copied in
 # an editor carries its noise with it. The match is confirmed on the noise of the flat paper inside it.
 CM_FLAT_GRADIENT = 10.0  # levels: steeper is an edge, and the 8 pixels around an edge are left out (JPEG ringing)
-CM_NOISE_MIN_STD = 0.8  # levels of noise needed on both sides: a picture with none proves nothing
-CM_MIN_PIXELS = 1500
-CM_MIN_CORRELATION = 0.5
+CM_BAND = (0.8, 2.5)  # pixels: the blurs whose difference is the grain compared
+CM_NOISE_MIN_STD = 0.6  # levels of grain needed on both sides: a picture with none proves nothing
+CM_GROW = 48  # pixels: the matched keypoints' box is grown by this much, as the copy reaches past its keypoints
+CM_MIN_CORE_CORRELATION = 0.15  # noise correlation at the best whole-pixel move needed to look further
+CM_LOCAL = 15  # pixels: the square over which the noise of copy and source must agree
+CM_LOCAL_CORRELATION = 0.6
+CM_MIN_PIXELS = 1500  # flat pixels where it agrees, for a flag (score 0.5 at this number)
 
 # --- recompressed_regions (JPEG) ----------------------------------------------------------------
 # The 8x8 block grid of an earlier JPEG compression: a patch from another JPEG pasted in brings its
@@ -436,6 +441,14 @@ def _residual(gray: np.ndarray) -> np.ndarray:
     return cv2.filter2D(gray.astype(np.float32), -1, k, borderType=cv2.BORDER_REFLECT)
 
 
+def _band(gray: np.ndarray) -> np.ndarray:
+    """The picture's grain at the scale a JPEG re-save keeps (a difference of two blurs): the finest
+    noise is what a re-save on a shifted block grid changes most."""
+    import cv2
+    g = gray.astype(np.float32)
+    return cv2.GaussianBlur(g, (0, 0), CM_BAND[0]) - cv2.GaussianBlur(g, (0, 0), CM_BAND[1])
+
+
 def _flat(gray: np.ndarray) -> np.ndarray:
     """Pixels of flat paper: away from edges (and the JPEG ringing around them) and not clipped."""
     import cv2
@@ -446,32 +459,46 @@ def _flat(gray: np.ndarray) -> np.ndarray:
     return ~near & (gray > 5) & (gray < 250)
 
 
-def _noise_correlation(gray: np.ndarray, box: tuple, move: Callable) -> float:
-    """Correlation of the noise of the flat paper inside `box` with that where `move` takes it."""
+def _noise_agreement(src: np.ndarray, dst: np.ndarray) -> tuple[float, int]:
+    """(correlation of the noise of the flat paper in two equal crops, pixels of it where the noise
+    agrees locally). A region copied in an editor carries its noise: there the two agree pixel
+    for pixel; two prints of the same word or crest, each with its own noise, do not."""
     import cv2
-    h, w = gray.shape
-    x0, y0, x1, y1 = (int(v) for v in box)
-    x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
-    if x1 - x0 < 16 or y1 - y0 < 16:
-        return 0.0
-    src = gray[y0:y1, x0:x1]
-    dst = move(x0, y0, x1, y1)
-    if dst is None or dst.shape != src.shape:
-        return 0.0
+    if src.shape != dst.shape or min(src.shape) < 16:
+        return 0.0, 0
     keep = _flat(src) & _flat(dst)
     if int(keep.sum()) < CM_MIN_PIXELS:
-        return 0.0
-    a, b = _residual(src)[keep], _residual(dst)[keep]
-    if min(float(a.std()), float(b.std())) / 6 < CM_NOISE_MIN_STD:  # the filter's gain on white noise is 6
-        return 0.0
-    return float(np.corrcoef(a, b)[0, 1])
+        return 0.0, 0
+    a, b = _band(src), _band(dst)
+    ka, kb = a[keep], b[keep]
+    if min(float(ka.std()), float(kb.std())) < CM_NOISE_MIN_STD:
+        return 0.0, 0
+    corr = float(np.corrcoef(ka, kb)[0, 1])
+    m = keep.astype(np.float32)
+    a, b = a * m, b * m
+    k = (CM_LOCAL, CM_LOCAL)
+    n = cv2.boxFilter(m, -1, k, normalize=False)
+    sab = cv2.boxFilter(a * b, -1, k, normalize=False)
+    saa = cv2.boxFilter(a * a, -1, k, normalize=False)
+    sbb = cv2.boxFilter(b * b, -1, k, normalize=False)
+    local = sab / np.sqrt(np.maximum(saa * sbb, 1e-6))
+    agree = keep & (n >= 0.3 * CM_LOCAL * CM_LOCAL) & (local >= CM_LOCAL_CORRELATION)
+    return corr, int(agree.sum())
 
 
 def _matched_pairs(small: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Keypoints of the picture matched with others of the same picture, far enough apart."""
     import cv2
-    orb = cv2.ORB_create(nfeatures=CM_FEATURES, fastThreshold=10, edgeThreshold=15)
-    kps, des = orb.detectAndCompute(small, None)
+    orb = cv2.ORB_create(nfeatures=CM_FEATURES * 4, fastThreshold=10, edgeThreshold=15)
+    found = orb.detect(small, None)
+    # the strongest in each cell of a grid: print and text would otherwise take every keypoint
+    h, w = small.shape
+    cells: dict = {}
+    for k in found:
+        cells.setdefault((int(k.pt[1] * CM_GRID / h), int(k.pt[0] * CM_GRID / w)), []).append(k)
+    per = max(CM_FEATURES // (CM_GRID * CM_GRID), 8)
+    chosen = [k for group in cells.values() for k in sorted(group, key=lambda k: -k.response)[:per]]
+    kps, des = orb.compute(small, chosen)
     if des is None or len(kps) < CM_MIN_INLIERS * 2:
         return np.zeros((0, 2), np.float32), np.zeros((0, 2), np.float32)
     pts = np.array([k.pt for k in kps], dtype=np.float32)
@@ -507,7 +534,7 @@ def check_copy_move(pic: Picture) -> Finding:
     gray = pic.gray
     small, scale = _resized(gray, CM_SIDE)
     src, dst = _matched_pairs(small)
-    best, where = 0.0, None
+    best, where = 0, None
     for _ in range(CM_MAX_MODELS):
         if len(src) < CM_MIN_INLIERS:
             break
@@ -532,50 +559,55 @@ def check_copy_move(pic: Picture) -> Finding:
         full = model.astype(np.float64).copy()
         full[:, 2] /= scale
         angle = abs(float(np.degrees(np.arctan2(model[1, 0], model[0, 0]))))
-        corr = _confirm(gray, box, full, scale, angle < 0.5 and abs(zoom - 1) < 0.01)
-        if corr > best:
+        agree = _confirm(gray, box, full, scale, angle < 0.5 and abs(zoom - 1) < 0.01)
+        if agree > best:
             dx, dy = full[0, 2], full[1, 2]
-            best, where = corr, (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
-    best = max(best, 0.0)
-    if best >= CM_MIN_CORRELATION:
-        return Finding("flag", round(min(best, 1.0), 3), SEVERITY["copy_move"], region=where)
-    return Finding("pass", round(min(best, 1.0), 3))
+            best, where = agree, (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
+    score = round(min(1.0, 0.5 * best / CM_MIN_PIXELS), 3)
+    if best >= CM_MIN_PIXELS:
+        return Finding("flag", score, SEVERITY["copy_move"], region=where)
+    return Finding("pass", score)
 
 
-def _confirm(gray: np.ndarray, box: tuple, full: np.ndarray, scale: float, shift_only: bool) -> float:
+def _confirm(gray: np.ndarray, box: tuple, full: np.ndarray, scale: float, shift_only: bool) -> int:
+    """Pixels of flat paper in `box` (grown by CM_GROW) whose noise is the same where the move takes them."""
     import cv2
     h, w = gray.shape
-    if shift_only:  # an editor's copy moves by whole pixels: find the exact move near the estimate
-        reach = int(np.ceil(1 / scale)) + 1
-        cx, cy = int(round(full[0, 2])), int(round(full[1, 2]))
-        best = 0.0
-
-        def shifted(dx: int, dy: int) -> Callable:
-            def move(x0: int, y0: int, x1: int, y1: int):  # noqa: ANN202
-                if x0 + dx < 0 or y0 + dy < 0 or x1 + dx > w or y1 + dy > h:
-                    return None
-                return gray[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
-            return move
-        # a coarse look at the middle of the region first, then the whole region at the best move
-        x0, y0, x1, y1 = box
-        mx, my = (x0 + x1) / 2, (y0 + y1) / 2
-        core = (max(x0, mx - 160), max(y0, my - 160), min(x1, mx + 160), min(y1, my + 160))
-        scores = {}
-        for dy in range(cy - reach, cy + reach + 1):
-            for dx in range(cx - reach, cx + reach + 1):
-                scores[(dx, dy)] = _noise_correlation(gray, core, shifted(dx, dy))
-        (dx, dy), first = max(scores.items(), key=lambda kv: kv[1])
-        if first < CM_MIN_CORRELATION * 0.5:
-            return first
-        best = _noise_correlation(gray, box, shifted(dx, dy))
-        return max(best, 0.0)
-
-    def warped(x0: int, y0: int, x1: int, y1: int):  # noqa: ANN202
+    x0, y0, x1, y1 = box
+    x0, y0, x1, y1 = (int(max(x0 - CM_GROW, 0)), int(max(y0 - CM_GROW, 0)), int(min(x1 + CM_GROW, w)),
+                      int(min(y1 + CM_GROW, h)))
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return 0
+    src = gray[y0:y1, x0:x1]
+    if not shift_only:
         m = full.copy()
-        m[:, 2] += m[:, :2] @ np.array([x0, y0], dtype=np.float64)  # sample the copy at each pixel of the source box
-        return cv2.warpAffine(gray, m, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                              borderMode=cv2.BORDER_CONSTANT)
-    return max(_noise_correlation(gray, box, warped), 0.0)
+        m[:, 2] += m[:, :2] @ np.array([x0, y0], dtype=np.float64)  # sample the copy at each pixel of the box
+        dst = cv2.warpAffine(gray, m, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                             borderMode=cv2.BORDER_REFLECT)
+        return _noise_agreement(src, dst)[1]
+
+    def at(dx: int, dy: int, a0: int, b0: int, a1: int, b1: int) -> Optional[np.ndarray]:
+        if a0 + dx < 0 or b0 + dy < 0 or a1 + dx > w or b1 + dy > h:
+            return None
+        return gray[b0 + dy:b1 + dy, a0 + dx:a1 + dx]
+    # an editor's copy moves by whole pixels: find the exact move near the estimate on the middle of the box
+    reach = int(np.ceil(1 / scale)) + 1
+    cx, cy = int(round(full[0, 2])), int(round(full[1, 2]))
+    mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+    core = (max(x0, mx - 200), max(y0, my - 200), min(x1, mx + 200), min(y1, my + 200))
+    best, move = -1.0, None
+    for dy in range(cy - reach, cy + reach + 1):
+        for dx in range(cx - reach, cx + reach + 1):
+            dst = at(dx, dy, *core)
+            if dst is None:
+                continue
+            corr = _noise_agreement(gray[core[1]:core[3], core[0]:core[2]], dst)[0]
+            if corr > best:
+                best, move = corr, (dx, dy)
+    if move is None or best < CM_MIN_CORE_CORRELATION:
+        return 0
+    dst = at(move[0], move[1], x0, y0, x1, y1)
+    return 0 if dst is None else _noise_agreement(src, dst)[1]
 
 
 def _phase_profiles(y: np.ndarray, axis: int) -> tuple[np.ndarray, np.ndarray]:
