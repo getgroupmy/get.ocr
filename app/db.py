@@ -157,6 +157,24 @@ class AuthenticityCheck(Base):
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class AuditCopy(Base):
+    """A copy of the file behind one line of the record of documents read (record_kind "document",
+    record_id its public_id) or of one authenticity check ("authenticity", its check_id), for the owner
+    to look at. The file itself is encrypted at data_dir/audit/<sha256>.bin, one per distinct content,
+    shared by every line that refers to it, and destroyed at expires_at (7 days at most)."""
+    __tablename__ = "audit_copies"
+    __table_args__ = (Index("ix_audit_copies_record", "record_kind", "record_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    record_kind: Mapped[str] = mapped_column(String(20))  # document | authenticity
+    record_id: Mapped[str] = mapped_column(String(40))
+    client_id: Mapped[str] = mapped_column(String(40), index=True)
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    content_type: Mapped[str] = mapped_column(String(60))
+    at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
 class AdminUser(Base):
     """A person who may use the console with a token of their own. role: admin, or viewer (may look and try, not change)."""
     __tablename__ = "admin_users"

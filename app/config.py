@@ -117,6 +117,10 @@ class Settings(BaseSettings):
     retention_days: int = 7  # job results are deleted this long after completion (0 = keep)
     # The record of documents read (their kind, never their content) is kept this many days; 0 keeps it.
     record_days: int = 0
+    # A copy of every file behind a line of that record (and of every authenticity check) is kept encrypted for the
+    # owner to look at in the console, for this many days: 7 at most (a larger value is taken as 7); 0 keeps none.
+    audit_copy_days: int = 7
+    audit_copy_max_gb: float = 5.0  # beyond this the oldest copies are destroyed first
     webhook_timeout_seconds: float = 10.0
     cors_origins: str = ""  # comma separated; empty = no CORS
 
@@ -160,6 +164,15 @@ class Settings(BaseSettings):
     @property
     def inputs_dir(self) -> Path:
         return self.data_dir / "inputs"
+
+    @property
+    def audit_dir(self) -> Path:
+        return self.data_dir / "audit"
+
+    @property
+    def audit_copy_keep_days(self) -> int:
+        """How long copies are kept: the setting, never more than 7 days."""
+        return max(0, min(int(self.audit_copy_days), 7))
 
     @property
     def max_upload_bytes(self) -> int:
