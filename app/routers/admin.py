@@ -10,14 +10,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
-from .. import crypto, extract, service
+from .. import copies, crypto, extract, service
 from ..auth import new_api_key, require_admin
 from ..config import get_settings, resolves_to_internal
-from ..db import AdminPassword, AdminTotp, AdminUser, ApiClient, Audit, DocumentRecord, Job, Route, Usage, get_db
+from ..db import (AdminPassword, AdminTotp, AdminUser, ApiClient, Audit, AuthenticityCheck, DocumentRecord, Job, Route,
+                  Usage, get_db)
 from ..errors import ApiError
 from .ocr import job_out, read_input
 
 router = APIRouter(prefix="/admin/api", tags=["admin"], dependencies=[Depends(require_admin)])
+# the copies of uploaded files kept for the owner: /admin/documents/{id}/copy and /admin/authenticity/{id}/copy
+copies_router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
 
 class CreateClient(BaseModel):
@@ -256,7 +259,8 @@ def stats(db: Session = Depends(get_db)):
             "jobs": by_status, "queue": service.queue_length(),
             "types": [{"type": t["type"], "label": t["label"]} for t in extract.catalogue()],
             "limits": {"max_upload_mb": s.max_upload_mb, "sync_max_pages": s.sync_max_pages, "max_pages": s.max_pages,
-                       "retention_days": s.retention_days}}
+                       "retention_days": s.retention_days},
+            "audit_copies": copies.summary(db)}  # how many files are kept and their size, never a name
 
 
 @router.get("/jobs")
@@ -267,16 +271,108 @@ def list_jobs(limit: int = 100, db: Session = Depends(get_db)):
     return {"jobs": [{**job_out(j, with_result=False), "client": names.get(j.client_id)} for j in jobs]}
 
 
+def _may_see_copies(request: Request) -> bool:
+    # a copy is a person's document: the owner and admins only, not viewers
+    return getattr(request.state, "role", "owner") in ("owner", "admin")
+
+
+def _copies_note() -> dict:
+    return {"keep_days": copies.keep_days(), "ceiling_days": copies.CEILING_DAYS}
+
+
 @router.get("/documents")
-def list_documents(limit: int = 100, db: Session = Depends(get_db)):
+def list_documents(request: Request, limit: int = 100, db: Session = Depends(get_db)):
     """The documents read for every client, newest first, each named by its kind, and how many of
-    each kind there have been. Never the text."""
+    each kind there have been. Never the text. `copy` says whether a copy of the file is kept
+    ("kept", until `copy_until`), was lost ("gone": e.g. a restored backup, which never holds them) or none."""
     names = dict(db.execute(select(ApiClient.id, ApiClient.name)).all())
-    rows = db.scalars(select(DocumentRecord).order_by(DocumentRecord.id.desc()).limit(max(1, min(limit, 500))))
+    rows = db.scalars(select(DocumentRecord).order_by(DocumentRecord.id.desc()).limit(max(1, min(limit, 500)))).all()
     counts = db.execute(select(DocumentRecord.document_type, func.count()).group_by(DocumentRecord.document_type)
                         .order_by(func.count().desc())).all()
-    return {"documents": [{**service.document_out(r), "client": names.get(r.client_id)} for r in rows],
-            "by_type": [{"document_type": t, "document_label": extract.label(t) or "Not recognised", "count": n} for t, n in counts]}
+    kept = copies.states(db, "document", [r.public_id for r in rows])
+    none = {"copy": None, "copy_until": None}
+    return {"documents": [{**service.document_out(r), "client": names.get(r.client_id), **kept.get(r.public_id, none)}
+                          for r in rows],
+            "by_type": [{"document_type": t, "document_label": extract.label(t) or "Not recognised", "count": n} for t, n in counts],
+            "may_view_copies": _may_see_copies(request), "copies": _copies_note()}
+
+
+@router.get("/authenticity")
+def list_authenticity(request: Request, limit: int = 100, db: Session = Depends(get_db)):
+    """The authenticity checks of every client, newest first: the status and reason codes, never the picture."""
+    names = dict(db.execute(select(ApiClient.id, ApiClient.name)).all())
+    rows = db.scalars(select(AuthenticityCheck).order_by(AuthenticityCheck.at.desc(), AuthenticityCheck.check_id)
+                      .limit(max(1, min(limit, 500)))).all()
+    kept = copies.states(db, "authenticity", [r.check_id for r in rows])
+    none = {"copy": None, "copy_until": None}
+    return {"checks": [{"id": r.check_id, "at": r.at.isoformat() + "Z", "client": names.get(r.client_id),
+                        "document_type": r.document_type, "side": r.side, "status": r.status,
+                        "reasons": [c for c in (r.reasons or "").split(",") if c], **kept.get(r.check_id, none)}
+                       for r in rows],
+            "may_view_copies": _may_see_copies(request), "copies": _copies_note()}
+
+
+_EXTENSION = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf"}
+_COPY_CSP = ("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; object-src 'self'; "
+             "base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+
+
+def _copy_row(request: Request, db: Session, record_kind: str, record_id: str):  # noqa: ANN202
+    if not _may_see_copies(request):
+        raise ApiError(403, "forbidden", "only the owner or an admin may see the copy of a file")
+    row = copies.copy_of(db, record_kind, record_id)
+    if row is None:
+        raise ApiError(404, "not_found", "no copy of this file is kept")
+    return row
+
+
+def _send_copy(request: Request, db: Session, record_kind: str, record_id: str) -> Response:
+    row = _copy_row(request, db, record_kind, record_id)
+    data = copies.load(row)
+    if data is None:
+        raise ApiError(410, "copy_gone", "the copy of this file is gone (a restored backup never holds them)")
+    body, media, inline = copies.for_viewing(data, row.content_type)
+    _audit(db, request, "copy.viewed", f"{record_kind} {record_id}")
+    name = f"{record_id}.{_EXTENSION.get(media, 'bin')}"
+    return Response(body, media_type=media, headers={
+        "Cache-Control": "no-store",
+        "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{name}"',
+        "X-Content-Type-Options": "nosniff",
+        # no script whatever the file holds; anything shown inline that is not a PDF is also sandboxed
+        "Content-Security-Policy": _COPY_CSP + ("" if media == "application/pdf" else "; sandbox"),
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex",
+    })
+
+
+def _destroy_copy(request: Request, db: Session, record_kind: str, record_id: str) -> Response:
+    _copy_row(request, db, record_kind, record_id)  # the owner or an admin; viewers never get this far
+    copies.forget(db, record_kind, [record_id])
+    _audit(db, request, "copy.destroyed", f"{record_kind} {record_id}")
+    return Response(status_code=204)
+
+
+@copies_router.get("/documents/{record_id}/copy", include_in_schema=False)
+def document_copy(record_id: str, request: Request, db: Session = Depends(get_db)):
+    """The file behind a line of the record of documents read, as it was received (a HEIC photo as a JPEG)."""
+    return _send_copy(request, db, "document", record_id)
+
+
+@copies_router.get("/authenticity/{record_id}/copy", include_in_schema=False)
+def authenticity_copy(record_id: str, request: Request, db: Session = Depends(get_db)):
+    """The file behind an authenticity check."""
+    return _send_copy(request, db, "authenticity", record_id)
+
+
+@copies_router.delete("/documents/{record_id}/copy", status_code=204, include_in_schema=False)
+def destroy_document_copy(record_id: str, request: Request, db: Session = Depends(get_db)):
+    """Destroy the copy now, before its time is up. The line stays."""
+    return _destroy_copy(request, db, "document", record_id)
+
+
+@copies_router.delete("/authenticity/{record_id}/copy", status_code=204, include_in_schema=False)
+def destroy_authenticity_copy(record_id: str, request: Request, db: Session = Depends(get_db)):
+    return _destroy_copy(request, db, "authenticity", record_id)
 
 
 @router.post("/try")
