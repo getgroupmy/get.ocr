@@ -273,7 +273,7 @@ def list_jobs(limit: int = 100, db: Session = Depends(get_db)):
 
 def _may_see_copies(request: Request) -> bool:
     # a copy is a person's document: the owner and admins only, not viewers
-    return getattr(request.state, "role", "owner") in ("owner", "admin")
+    return getattr(request.state, "role", None) in ("owner", "admin")  # no role known: no copies
 
 
 def _copies_note() -> dict:
