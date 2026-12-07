@@ -110,6 +110,7 @@ app.add_middleware(_AdminStaysHome)
 app.include_router(ocr.router)
 app.include_router(session.router)
 app.include_router(admin.router)
+app.include_router(admin.copies_router)
 
 
 @app.exception_handler(ApiError)

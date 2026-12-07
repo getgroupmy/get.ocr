@@ -1,5 +1,6 @@
 #!/bin/bash
 # Copy the data folder (the database and any queued files, all encrypted) to a dated archive.
+# The copies of uploaded files kept for the owner ($DATA/audit, 7 days at most) are never included.
 #   ./scripts/backup.sh                 into ./backups
 #   ./scripts/backup.sh /Volumes/NAS/ocr
 # The archive is useless without OCR_STORAGE_KEY from .env. Keep a copy of that key somewhere else
@@ -20,6 +21,9 @@ for db in "$DATA"/*.db; do
   "$PY" -c 'import sqlite3, sys; a = sqlite3.connect(sys.argv[1]); b = sqlite3.connect(sys.argv[2]); a.backup(b); b.close(); a.close()' "$db" "$TMP/data/$(basename "$db")"
 done
 [ -d "$DATA/inputs" ] && cp -R "$DATA/inputs" "$TMP/data/inputs"
+# Never the audit folder: the copies of uploaded files kept for the owner are destroyed after 7 days at
+# most, and a backup would outlive that. Only the database and inputs are copied above; this makes sure.
+rm -rf "$TMP/data/audit"
 tar -czf "$OUT" -C "$TMP" data
 date -u +%Y-%m-%dT%H:%M:%SZ > "$DATA/last_backup"   # the service shows this in /health and warns when it grows old
 find "$DEST" -name 'get-ocr-*.tar.gz' -mtime +30 -delete

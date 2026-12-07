@@ -14,7 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import authenticity, extract, hints, service, storage
+from .. import authenticity, copies, extract, hints, service, storage
 from ..auth import require_client
 from ..config import get_settings
 from ..db import ApiClient, AuthenticityCheck, Correction, DocumentRecord, Job, get_db
@@ -237,10 +237,11 @@ def _several(fields: dict, name: str) -> tuple:
 
 @router.post("/ocr", openapi_extra=_FILE_BODY, summary="Read a file now")
 async def ocr_now(request: Request, client: ApiClient = Depends(require_client), db: Session = Depends(get_db)):
-    """Reads an image or a short PDF and answers with the text. The file and the text are not
-    stored: they exist only in memory for the length of the request. One line goes into the record
-    of documents read (GET /v1/documents): the time, the number of pages, the kind of document it
-    was found to be and your `external_ref` if you sent one.
+    """Reads an image or a short PDF and answers with the text. The text is not stored. One line goes
+    into the record of documents read (GET /v1/documents): the time, the number of pages, the kind of
+    document it was found to be and your `external_ref` if you sent one. A copy of the file is kept
+    encrypted on this server for the owner to look at in the console, 7 days at most
+    (`OCR_AUDIT_COPY_DAYS`), then destroyed; it goes at once with its line (DELETE /v1/documents/{id}).
 
     **A hint of what the document is.** `document_type`, `document_name` and `side` say what you already
     know the document to be (the eKYC server sends them with every picture). They are optional, are not
@@ -280,7 +281,8 @@ async def _now(db: Session, client: ApiClient, data: bytes, options: dict, kind:
     service.record_usage(db, client.id, kind, True, len(result["pages"]), len(data), result["duration_ms"])
     if kind == "extract":
         service.note_if_slow("/v1/extract", result, options.get("extract") or "auto")
-    service.record_document(db, client.id, "sync", result, external_ref=ref)  # what kind it was, never its content
+    # what kind it was, never its content; the file itself is kept encrypted for the owner, 7 days at most
+    service.record_document(db, client.id, "sync", result, external_ref=ref, data=data)
     service.apply_corrections(db, client.id, result)
     service.note_duplicates(db, client.id, data, result)
     try:
@@ -375,9 +377,10 @@ async def match_documents(request: Request, client: ApiClient = Depends(require_
 async def extract_now(request: Request, client: ApiClient = Depends(require_client), db: Session = Depends(get_db)):
     """Reads an invoice, receipt, bank statement or order list and answers with
     its fields, its lines, and checks on them. The text is turned into fields by
-    a language model running on this server; nothing is sent elsewhere, and the file, the text
-    and the fields are not stored. One line per document goes into the record of documents read
-    (GET /v1/documents): its kind, its pages and your `external_ref` if you sent one."""
+    a language model running on this server; nothing is sent elsewhere, and the text and the
+    fields are not stored. One line per document goes into the record of documents read
+    (GET /v1/documents): its kind, its pages and your `external_ref` if you sent one. A copy of the
+    file is kept encrypted for the owner, 7 days at most (`OCR_AUDIT_COPY_DAYS`), then destroyed."""
     data, options, ref = await read_input(request)
     options["extract"] = options["extract"] or "auto"
     result = await _now(db, client, data, options, "extract", ref)
@@ -426,8 +429,9 @@ _NOT_HERE = {
 @router.post("/analyse", openapi_extra=_ANALYSE_BODY, summary="Say what a document is, whether it is the one expected, and read it")
 async def analyse_now(request: Request, client: ApiClient = Depends(require_client), db: Session = Depends(get_db)):
     """One reading of a file answers three questions: what the document is, whether it is what you
-    asked your user for, and what it says. Nothing is stored but one line in the record of documents
-    read (its kind as found, its pages, your `external_ref`).
+    asked your user for, and what it says. Nothing of what is read is stored: one line goes in the
+    record of documents read (its kind as found, its pages, your `external_ref`), and a copy of the
+    file is kept encrypted for the owner, 7 days at most (`OCR_AUDIT_COPY_DAYS`), then destroyed.
 
     **`identify`** is always in the answer, and is worked out from the pages alone before any field is
     read: the same whatever else you ask for, with the model running or not.
@@ -496,7 +500,7 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
     service.record_usage(db, client.id, usage, not failed, result["pages_read"], len(data), result["duration_ms"])  # work and all
     # the record takes what the document was found to be: never what the caller expected or what it was read as
     service.record_document(db, client.id, "sync", {"identified_type": result["identify"]["type"], "pages": result["pages"]},
-                            external_ref=ref)
+                            external_ref=ref, data=data)
     read = {"document_type": part["read_as"], "fields": part["fields"]} if part.get("status") == "done" else {}
     service.apply_corrections(db, client.id, read)
     # a file whose fields could not be had is sent again: that sending is then no duplicate of this one
@@ -642,6 +646,7 @@ def delete_document(record_id: str, client: ApiClient = Depends(require_client),
                                                  DocumentRecord.client_id == client.id))
     if row is None:
         raise ApiError(404, "not_found", "document record not found")
+    copies.forget(db, "document", [row.public_id])  # the copy of its file goes with it
     db.delete(row)
     return Response(status_code=204)
 
@@ -666,7 +671,9 @@ def get_job(job_id: str, client: ApiClient = Depends(require_client), db: Sessio
 def delete_job(job_id: str, client: ApiClient = Depends(require_client), db: Session = Depends(get_db)):
     job = _get(db, client, job_id)
     storage.delete(job.id)
-    for row in db.scalars(select(DocumentRecord).where(DocumentRecord.job_id == job.id)).all():
+    rows = db.scalars(select(DocumentRecord).where(DocumentRecord.job_id == job.id)).all()
+    copies.forget(db, "document", [r.public_id for r in rows])  # and the copies of the file kept for the owner
+    for row in rows:
         db.delete(row)  # the lines the job left in the record of documents read go with it
     db.delete(job)
     return Response(status_code=204)
@@ -702,8 +709,9 @@ async def authenticity_check(request: Request, client: ApiClient = Depends(requi
     (`review`; `resubmit` for low_quality; `retry` for a temporary problem), else `clear` (`continue`).
     `screen_capture` (a screenshot or a photo of a screen) and `metadata_inconsistent` are informational
     (low) and never change the status on their own. An empty `document_type` or `side` is taken as not
-    sent. `clear` says nothing was found, never that the document is genuine. Nothing of the picture or its
-    text is stored: one line per call keeps the status, the reason codes and the file's hash."""
+    sent. `clear` says nothing was found, never that the document is genuine. Nothing read from the picture
+    is stored: one line per call keeps the status, the reason codes and the file's hash, and a copy of the
+    file is kept encrypted for the owner, 7 days at most (`OCR_AUDIT_COPY_DAYS`), then destroyed."""
     data, fields = await read_fields(request, unlock=False, at_least_mb=authenticity.MIN_UPLOAD_MB)
     document_type = authenticity.clean_document_type(fields.get("document_type"))
     side = authenticity.clean_side(fields.get("side"))
@@ -718,6 +726,7 @@ async def authenticity_check(request: Request, client: ApiClient = Depends(requi
                              document_type=document_type, side=side, status=result["status"],
                              reasons=",".join(sorted(set(codes)))[:300], policy_version=result["policy_version"],
                              duration_ms=ms))
+    copies.keep(db, "authenticity", [result["check_id"]], client.id, data)  # for the owner, 7 days at most; never raises
     try:
         db.commit()  # before the answer leaves
     except Exception as exc:  # noqa: BLE001 - keeping the count and the line never fails a check

@@ -14,7 +14,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from . import codes, crypto, engine, extract, gaps, hints, jawi, lists, marks, orders, scripts, signatures, storage, vision, webhooks
+from . import codes, copies, crypto, engine, extract, gaps, hints, jawi, lists, marks, orders, scripts, signatures, storage, vision, webhooks
 from .config import get_settings
 from .db import (ApiClient, AuthenticityCheck, Correction, DocumentRecord, Job, Route, Seen, Usage, session_scope,
                  utcnow)
@@ -603,20 +603,27 @@ def record_usage(db: Session, client_id: str, kind: str, ok: bool, pages: int, s
 
 
 def record_document(db: Session, client_id: str, kind: str, result: dict, job_id: Optional[str] = None,
-                    external_ref: Optional[str] = None) -> None:
+                    external_ref: Optional[str] = None, data: Optional[bytes] = None) -> list:
     """The record of a document read: its kind by name, never its content. A file that held
     several documents gets a line for each. A line that cannot be written is given up: the
-    reading, its usage row and the job are never lost to the record."""
+    reading, its usage row and the job are never lost to the record. With `data`, the file is
+    kept for the owner to look at (app/copies.py: encrypted, 7 days at most). Returns the lines' ids."""
     if external_ref is not None:  # half a surrogate pair (a reference cut inside an emoji) cannot be stored
         external_ref = external_ref.encode("utf-8", "replace").decode("utf-8")[:200]
+    ids = []
     try:
         with db.begin_nested():  # a savepoint: only the lines are undone when they cannot be written
             for doc in result.get("documents") or [result]:
-                db.add(DocumentRecord(public_id="doc_" + secrets.token_hex(12), client_id=client_id, kind=kind,
+                ids.append("doc_" + secrets.token_hex(12))
+                db.add(DocumentRecord(public_id=ids[-1], client_id=client_id, kind=kind,
                                       job_id=job_id, external_ref=external_ref, document_type=kind_of(doc),
                                       pages=len(doc.get("pages") or [])))
     except Exception:  # noqa: BLE001 - the record never fails a reading
         log.warning("the record of a document read could not be written", exc_info=True)
+        return []
+    if data is not None:
+        copies.keep(db, "document", ids, client_id, data)  # never raises
+    return ids
 
 
 def document_out(row: DocumentRecord) -> dict:
@@ -671,7 +678,7 @@ def process(job_id: str) -> None:
                 apply_corrections(db, client_id, result)
                 note_duplicates(db, client_id, data, result)
             job.status, job.result, job.pages = "completed", result, len(result["pages"])
-            record_document(db, client_id, "job", result, job_id, job.external_ref)
+            record_document(db, client_id, "job", result, job_id, job.external_ref, data=data)
         record_usage(db, client_id, "job", error is None, job.pages or 0, size,
                      int((time.monotonic() - started) * 1000))
         storage.delete(job_id)
@@ -698,12 +705,17 @@ def _work() -> None:
 
 def housekeeping() -> None:
     """Delete stored results once the retention period is over, and old lines of the record of
-    documents read (and of the authenticity checks) when a time is set for them."""
+    documents read (and of the authenticity checks) when a time is set for them. Copies of files
+    kept for the owner are destroyed when due (7 days at most), and with their lines."""
     kept = get_settings().record_days
     if kept > 0:
         with session_scope() as db:
             db.execute(delete(DocumentRecord).where(DocumentRecord.at < utcnow() - timedelta(days=kept)))
             db.execute(delete(AuthenticityCheck).where(AuthenticityCheck.at < utcnow() - timedelta(days=kept)))
+    try:
+        copies.housekeeping()
+    except Exception:  # noqa: BLE001 - the rest of the housekeeping still runs; the next round tries again
+        log.exception("destroying audit copies failed")
     days = get_settings().retention_days
     if days <= 0:
         return
