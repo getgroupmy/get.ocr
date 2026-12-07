@@ -28,6 +28,9 @@ CEILING_DAYS = 7  # whatever the setting says
 KINDS = ("document", "authenticity")
 VIEWABLE = ("image/jpeg", "image/png", "image/webp", "application/pdf")  # shown in the browser as they are
 STRAY_GRACE_SECONDS = 600  # a file just written whose row is not committed yet is not a stray
+# A row or file dated later than now by more than this was written while the clock was ahead: it is
+# destroyed, so that setting the clock back never keeps a copy beyond 7 days of real time.
+FUTURE_SLACK_SECONDS = 600
 _HEIC_BRANDS = (b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1")
 
 
@@ -136,10 +139,18 @@ def forget(db: Session, record_kind: str, record_ids: Iterable[str]) -> int:
                                                          AuditCopy.record_id.in_(ids))).all())
 
 
+def _live() -> tuple:
+    """What a live row is: not past its time, not older than 7 days, and not dated in the future
+    (written while the clock was ahead). Measured from now, never only from the row's own dates."""
+    now = utcnow()
+    return (AuditCopy.expires_at > now, AuditCopy.at > _ceiling(), AuditCopy.at <= _future(),
+            AuditCopy.expires_at <= now + timedelta(days=CEILING_DAYS, seconds=FUTURE_SLACK_SECONDS))
+
+
 def copy_of(db: Session, record_kind: str, record_id: str) -> Optional[AuditCopy]:
     """The newest live row of a line, or None."""
     return db.scalar(select(AuditCopy).where(AuditCopy.record_kind == record_kind, AuditCopy.record_id == record_id,
-                                             AuditCopy.expires_at > utcnow(), AuditCopy.at > _ceiling())
+                                             *_live())
                      .order_by(AuditCopy.at.desc()).limit(1))
 
 
@@ -157,7 +168,7 @@ def states(db: Session, record_kind: str, record_ids: list) -> dict:
     if not record_ids:
         return {}
     rows = db.scalars(select(AuditCopy).where(AuditCopy.record_kind == record_kind, AuditCopy.record_id.in_(record_ids),
-                                              AuditCopy.expires_at > utcnow(), AuditCopy.at > _ceiling())
+                                              *_live())
                       .order_by(AuditCopy.at)).all()
     newest = {r.record_id: r for r in rows}
     exists: dict = {}
@@ -170,7 +181,8 @@ def states(db: Session, record_kind: str, record_ids: list) -> dict:
 
 
 def load(row: AuditCopy) -> Optional[bytes]:
-    """The bytes exactly as they were received, or None when the file is gone."""
+    """The bytes as they were kept (as received; a PDF sent with its password, as it was opened), or
+    None when the file is gone."""
     try:
         return crypto.decrypt(_path(row.sha256).read_bytes(), aad=row.sha256.encode())
     except FileNotFoundError:
@@ -202,15 +214,22 @@ def _ceiling() -> datetime:
     return utcnow() - timedelta(days=CEILING_DAYS)
 
 
+def _future() -> datetime:
+    return utcnow() + timedelta(seconds=FUTURE_SLACK_SECONDS)
+
+
 def housekeeping() -> dict:
     """Destroy what is due: rows past expires_at, rows older than the setting allows or than 7 days
     whatever it says (all of them when it is 0), rows whose line is gone, then files no row refers to
-    and files older than 7 days. Last, the oldest files beyond the size cap."""
+    and files older than 7 days. Rows and files dated in the future (written while the clock was
+    ahead) go too, so a clock set back never keeps a copy longer. Last, the oldest files beyond the
+    size cap."""
     now = utcnow()
     days = keep_days()
     gone = 0
     with session_scope() as db:
-        due = [AuditCopy.expires_at <= now, AuditCopy.at <= _ceiling()]
+        due = [AuditCopy.expires_at <= now, AuditCopy.at <= _ceiling(), AuditCopy.at > _future(),
+               AuditCopy.expires_at > now + timedelta(days=CEILING_DAYS, seconds=FUTURE_SLACK_SECONDS)]
         due.append(AuditCopy.id.isnot(None) if days <= 0 else AuditCopy.at <= now - timedelta(days=days))
         rows = db.scalars(select(AuditCopy).where(or_(*due))).all()
         docs = select(DocumentRecord.public_id)
@@ -229,13 +248,14 @@ def housekeeping() -> dict:
                 if p.is_dir():
                     continue
                 age = time.time() - p.stat().st_mtime
+                ahead = age < -FUTURE_SLACK_SECONDS  # written while the clock was ahead
                 sha = p.name[:-4] if p.name.endswith(".bin") else None
-                if sha in known:  # in use: only a file older than the ceiling goes, with its rows
-                    if age > CEILING_DAYS * 86400:
+                if sha in known:  # in use: only a file older than the ceiling (or dated ahead) goes, with its rows
+                    if age > CEILING_DAYS * 86400 or ahead:
                         p.unlink(missing_ok=True)
                         with session_scope() as db:
                             gone += _drop(db, db.scalars(select(AuditCopy).where(AuditCopy.sha256 == sha)).all())
-                elif days <= 0 or age > STRAY_GRACE_SECONDS:  # no row refers to it
+                elif days <= 0 or age > STRAY_GRACE_SECONDS or ahead:  # no row refers to it
                     p.unlink(missing_ok=True)
             except OSError:
                 log.warning("an audit copy's file could not be checked or removed")

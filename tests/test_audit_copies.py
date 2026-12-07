@@ -17,7 +17,7 @@ from sqlalchemy import select
 
 from app import copies, service
 from app.config import get_settings
-from app.db import Audit, AuditCopy, DocumentRecord, session_scope, utcnow
+from app.db import Audit, AuditCopy, AuthenticityCheck, DocumentRecord, session_scope, utcnow
 from tests import synth
 from tests.conftest import ADMIN
 
@@ -186,6 +186,32 @@ def test_a_line_purged_by_record_days_loses_its_copy(client, api_key, fast_readi
     assert rows_for(rid) == [] and not file_of(hashlib.sha256(data).hexdigest()).exists()
 
 
+
+def test_an_authenticity_check_purged_by_record_days_loses_its_copy(client, api_key, fast_reading, monkeypatch):
+    data = picture(52)
+    r = client.post("/v1/authenticity/check", files={"file": ("p.png", data, "image/png")}, headers=api_key)
+    assert r.status_code == 200, r.text
+    cid = r.json()["check_id"]
+    assert rows_for(cid) and file_of(hashlib.sha256(data).hexdigest()).exists()
+    with session_scope() as db:
+        db.scalar(select(AuthenticityCheck).where(AuthenticityCheck.check_id == cid)).at = utcnow() - timedelta(days=40)
+    monkeypatch.setattr(get_settings(), "record_days", 30)
+    service.housekeeping()
+    assert rows_for(cid) == [] and not file_of(hashlib.sha256(data).hexdigest()).exists()
+
+
+def test_a_locked_pdf_is_kept_opened_without_its_password(client, api_key, fast_reading):
+    locked = (ROOT / "tests" / "pictures" / "locked.pdf").read_bytes()
+    r = client.post("/v1/ocr", files={"file": ("l.pdf", locked, "application/pdf")},
+                    data={"external_ref": "copy-locked-1", "pdf_password": "rahsia123"}, headers=api_key)
+    assert r.status_code == 200, r.text
+    [row] = rows_for(line_of(client, api_key, "copy-locked-1"))
+    kept = copies.load(row)
+    assert row.sha256 == hashlib.sha256(kept).hexdigest() != hashlib.sha256(locked).hexdigest()
+    assert row.content_type == "application/pdf" and b"rahsia123" not in kept
+    from app import documents
+    assert documents.unlock(kept, "made-up") == kept  # opens with no password: the owner can look at it
+
 # --- destruction -------------------------------------------------------------------------------
 def test_a_copy_goes_at_its_time_and_after_7_days_whatever_the_setting(client, api_key, fast_reading, monkeypatch):
     first, second = picture(61), picture(62)
@@ -204,6 +230,38 @@ def test_a_copy_goes_at_its_time_and_after_7_days_whatever_the_setting(client, a
     assert rows_for(b) == [] and not file_of(hashlib.sha256(second).hexdigest()).exists()
     assert client.get(f"/v1/documents?external_ref=copy-exp-2", headers=api_key).json()["documents"]  # the line stays
 
+
+
+@pytest.mark.parametrize("ahead", [timedelta(days=2), timedelta(days=365)])
+def test_a_copy_written_while_the_clock_was_ahead_is_destroyed(client, api_key, fast_reading, ahead):
+    data = picture(63 + ahead.days)
+    rid = ocr(client, api_key, data, f"copy-ahead-{ahead.days}")
+    path = file_of(hashlib.sha256(data).hexdigest())
+    with session_scope() as db:
+        row = db.scalar(select(AuditCopy).where(AuditCopy.record_id == rid))
+        row.at = utcnow() + ahead
+        row.expires_at = row.at + timedelta(days=7)
+    later = time.time() + ahead.total_seconds()
+    os.utime(path, (later, later))
+    stray = get_settings().audit_dir / (("c" if ahead.days < 30 else "d") * 64 + ".bin")
+    stray.write_bytes(b"made-up")
+    os.utime(stray, (later, later))  # no row refers to it, and it is dated ahead: not a file just written
+    line = next(d for d in client.get("/admin/api/documents", headers=ADMIN).json()["documents"] if d["id"] == rid)
+    assert line["copy"] is None  # not shown, even before the housekeeping
+    assert client.get(f"/admin/documents/{rid}/copy", headers=ADMIN).status_code == 404
+    service.housekeeping()
+    assert rows_for(rid) == [] and not path.exists() and not stray.exists()
+
+
+def test_a_row_dated_ahead_goes_even_when_its_file_is_not(client, api_key, fast_reading):
+    data = picture(64)
+    rid = ocr(client, api_key, data, "copy-ahead-row")
+    with session_scope() as db:
+        row = db.scalar(select(AuditCopy).where(AuditCopy.record_id == rid))
+        row.expires_at = utcnow() + timedelta(days=30)  # beyond 7 days from now, whatever `at` says
+    assert client.get(f"/admin/documents/{rid}/copy", headers=ADMIN).status_code == 404
+    service.housekeeping()
+    assert rows_for(rid) == [] and not file_of(hashlib.sha256(data).hexdigest()).exists()
 
 def test_a_larger_setting_still_writes_7_days(client, api_key, fast_reading, monkeypatch):
     monkeypatch.setattr(get_settings(), "audit_copy_days", 365)

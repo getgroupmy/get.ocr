@@ -14,7 +14,7 @@ webhooks, and data encrypted at rest.
 | | |
 |---|---|
 | **Input** | JPEG, PNG, HEIC (iPhone photos), WEBP, TIFF (multi-page), BMP, GIF, PDF (with `pdf_password` when it is locked), Word (.docx) and Excel (.xlsx), up to `OCR_MAX_UPLOAD_MB` |
-| **Read now** | `POST /v1/ocr` answers in the same request. Images and PDFs up to `OCR_SYNC_MAX_PAGES` pages. Neither the file nor its text is stored |
+| **Read now** | `POST /v1/ocr` answers in the same request. Images and PDFs up to `OCR_SYNC_MAX_PAGES` pages. The text is not stored; the file is kept encrypted for the owner, 7 days at most (see Copies of files for audit) |
 | **Queue** | `POST /v1/jobs` for long PDFs. Answers at once with a job id; the result comes by signed webhook or by polling |
 | **Output** | Plain text in reading order, and every line with its position and the model's confidence |
 | **PDF text layer** | A PDF page that already carries text is read from that text (exact and fast). Scanned pages are read as pictures. `force_ocr` reads everything as pictures |
@@ -1347,9 +1347,10 @@ answered in the time of its reading.
 | `document_type` | `/v1/ocr` | A hint from get.ekyc that makes a card's reading faster. It asks for no fields and changes no answer |
 
 A file longer than this server reads at once (`OCR_SYNC_MAX_PAGES`) is read on its first pages:
-`pages_read` of `page_count`. Send `pages` to choose others. Nothing is stored but one line in the
-record of documents read, under what the document was found to be (never what was expected or
-what it was read as). A call whose fields were asked for and could not be had counts as a failed
+`pages_read` of `page_count`. Send `pages` to choose others. Nothing that is read is stored: one
+line goes in the record of documents read, under what the document was found to be (never what was
+expected or what it was read as), and the file is kept encrypted for the owner, 7 days at most (see
+Copies of files for audit). A call whose fields were asked for and could not be had counts as a failed
 request in the usage figures.
 
 From Deno or Node with `sdk/get_ocr.ts`:
@@ -1486,9 +1487,11 @@ audit below); the console's Authenticity checks tab lists the lines with a View 
 So that the owner can see the picture behind each line of the console's record (a line that says
 "Not recognised" says nothing of what was sent), the file behind every line of the record of
 documents read (`POST /v1/ocr`, `/v1/extract`, `/v1/analyse`, and a job when its line is written) and
-behind every `POST /v1/authenticity/check` is kept, exactly as it was received (its SHA-256 is the
-one in the answer), for a few days, then destroyed. `/v1/searchable`, `/v1/match` and a reading tried
-in the console keep nothing.
+behind every `POST /v1/authenticity/check` is kept, exactly as it was received (for a check, its
+SHA-256 is the `input_sha256` in the answer), for a few days, then destroyed. One exception: a PDF
+sent with `pdf_password` is kept as it was opened, without its password (the password is never
+kept, so a locked copy could not be looked at), and its SHA-256 is then that of the opened file.
+`/v1/searchable`, `/v1/match` and a reading tried in the console keep nothing.
 
 | Setting | Default | |
 |---|---|---|
@@ -1501,9 +1504,10 @@ in the console keep nothing.
   line refers to which file, its size, its kind (by its first bytes: JPEG, PNG, HEIC, WebP, PDF, or
   other) and when it is destroyed. Everything stays on this machine.
 - **Destroyed.** Housekeeping (at start and every 10 minutes) destroys a copy when its time is up, any
-  copy older than 7 days whatever the setting says, files no line refers to, and the copy of a line
-  that is removed (`DELETE /v1/documents/{id}`, deleting a job, `OCR_RECORD_DAYS`): a removed line's
-  copy goes at once, the rest within 10 minutes.
+  copy older than 7 days whatever the setting says, any copy or file dated more than 10 minutes ahead
+  of the clock (written while the Mac's clock was fast, so setting it right never keeps one longer),
+  files no line refers to, and the copy of a line that is removed (`DELETE /v1/documents/{id}`,
+  deleting a job, `OCR_RECORD_DAYS`): a removed line's copy goes at once, the rest within 10 minutes.
 - **Never in a backup.** `scripts/backup.sh` copies the database and queued files only, never
   `audit/`. A restored database may hold rows of copies whose files are gone: the console shows
   "copy gone".
