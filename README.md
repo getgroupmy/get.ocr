@@ -1474,10 +1474,53 @@ photo about 0.7 s (about 0.3 GB at its peak), a 1200x1600 JPEG about 0.24 s, a 6
 about 1.3 s (0.6 GB), an 8000x6000 (48 MP) JPEG about 0.35 s (decoded at half size), a scanned PDF page
 about 0.22 s, a born-digital PDF page about 1 ms. A screenshot read for the MyJPJ test about 1.3 s (one OCR reading).
 
-**What is kept.** Nothing of the picture or of its text. One line in the usage counts (kind
+**What is kept.** Nothing read from the picture. One line in the usage counts (kind
 `authcheck`) and one in the table `authenticity_checks`: the check id, the client, the time, the
 file's SHA-256, the `document_type` and `side` sent, the status, the reason codes, the policy version
 and the time taken. Its lines are removed with the record of documents read (`OCR_RECORD_DAYS`).
+A copy of the file itself is kept encrypted for the owner, 7 days at most (see Copies of files for
+audit below); the console's Authenticity checks tab lists the lines with a View link.
+
+### Copies of files for audit (7 days at most)
+
+So that the owner can see the picture behind each line of the console's record (a line that says
+"Not recognised" says nothing of what was sent), the file behind every line of the record of
+documents read (`POST /v1/ocr`, `/v1/extract`, `/v1/analyse`, and a job when its line is written) and
+behind every `POST /v1/authenticity/check` is kept, exactly as it was received (its SHA-256 is the
+one in the answer), for a few days, then destroyed. `/v1/searchable`, `/v1/match` and a reading tried
+in the console keep nothing.
+
+| Setting | Default | |
+|---|---|---|
+| `OCR_AUDIT_COPY_DAYS` | `7` | how long a copy is kept. **7 at most**: a larger value is taken as 7. `0` keeps none, and destroys any left at the next housekeeping |
+| `OCR_AUDIT_COPY_MAX_GB` | `5` | beyond this the oldest copies are destroyed first |
+
+- **Where.** Encrypted with `OCR_STORAGE_KEY` (AES-256-GCM, as a queued file is) at
+  `<data folder>/audit/<sha256>.bin`: one file per distinct content, shared by every line that refers
+  to it (the same picture sent twice is one file, two lines). The table `audit_copies` says which
+  line refers to which file, its size, its kind (by its first bytes: JPEG, PNG, HEIC, WebP, PDF, or
+  other) and when it is destroyed. Everything stays on this machine.
+- **Destroyed.** Housekeeping (at start and every 10 minutes) destroys a copy when its time is up, any
+  copy older than 7 days whatever the setting says, files no line refers to, and the copy of a line
+  that is removed (`DELETE /v1/documents/{id}`, deleting a job, `OCR_RECORD_DAYS`): a removed line's
+  copy goes at once, the rest within 10 minutes.
+- **Never in a backup.** `scripts/backup.sh` copies the database and queued files only, never
+  `audit/`. A restored database may hold rows of copies whose files are gone: the console shows
+  "copy gone".
+- **Who sees them.** The console only, never an API client: the owner's token and console users with
+  the role `admin`, not `viewer`s (they are people's documents). The Documents and Authenticity
+  checks tabs show "View" (opens in a new tab) and "until <date>" on lines with a copy, and "Destroy"
+  to destroy one early. `GET /admin/documents/{id}/copy` and `GET /admin/authenticity/{check_id}/copy`
+  answer the file with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a
+  Content-Security-Policy that runs no script; a JPEG, PNG, WebP or PDF is shown inline, a HEIC photo
+  as a JPEG made from it (the copy stays as it was), anything else (an SVG, an HTML page) only as a
+  download of `application/octet-stream`. `DELETE` on the same address destroys it early. Every view
+  and every early destruction is written to the console's activity log (who, when, which line), never
+  the content.
+- **How many.** The console shows the number of files kept and their total size (`GET /admin/api/stats`,
+  `audit_copies`), no names.
+- Keeping a copy never fails or holds up a call: anything that goes wrong is logged as a warning
+  (without content) and the call goes on.
 
 ### Queue a long PDF
 
@@ -1545,9 +1588,10 @@ the NAS: treat a failed call as "no text yet", not as a blocker.
 
 ## Security and privacy
 
-- `POST /v1/ocr`, `POST /v1/extract` and `POST /v1/analyse` keep neither the file nor its text: both exist only in
-  memory during the request, whatever the file's size and whether it came in a form or in JSON. A PDF's password
-  is used once to open the file and is passed on to nothing.
+- `POST /v1/ocr`, `POST /v1/extract` and `POST /v1/analyse` keep no text: it exists only in memory during the
+  request. The file is kept as an encrypted copy for the owner, 7 days at most (`OCR_AUDIT_COPY_DAYS`, 0 keeps
+  none), then destroyed, and never put in a backup: see Copies of files for audit. A PDF's password is used once
+  to open the file and is passed on to nothing.
 - The record of documents read holds, per document, the time, the client, how it was read, the pages, the kind and
   your `external_ref` if you sent one. No file name, no text. It is not encrypted. A line stays until it is removed
   (`DELETE /v1/documents/{id}`, or with its job), or for `OCR_RECORD_DAYS` days when that is set.

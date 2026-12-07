@@ -49,6 +49,8 @@
   .notice.bad { border-left-color:var(--bad); } .notice.ok { border-left-color:var(--ok); }
   .tag { font-size:12px; padding:2px 8px; border-radius:99px; border:1px solid var(--line); }
   .tag.ok { color:var(--ok); } .tag.bad { color:var(--bad); } .tag.warn { color:var(--warn); }
+  button.link { background:none; border:0; padding:0; font:inherit; color:var(--accent); cursor:pointer; text-decoration:underline; }
+  button.link.danger { color:var(--bad); }
   .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin-bottom:16px; }
   .stat { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
   .stat b { display:block; font-size:22px; } .stat span { color:var(--muted); font-size:13px; }
@@ -93,6 +95,7 @@
       <button role="tab" data-tab="clients" aria-selected="true">API clients</button>
       <button role="tab" data-tab="try">Try it</button>
       <button role="tab" data-tab="jobs">Documents</button>
+      <button role="tab" data-tab="checks">Authenticity checks</button>
       <button role="tab" data-tab="people">People</button>
       <button role="tab" data-tab="integrate">Integrate</button>
       <button role="tab" data-tab="changelog">Changelog</button>
@@ -232,12 +235,26 @@
       <div class="card">
         <h2>Documents read</h2>
         <p class="muted small">Every document an app had read, named by its kind. A kind is given only when the document itself shows it (the form it is, or its heading); anything else is "Not recognised". Nothing of a document's content is kept here.</p>
+        <p class="muted small" data-copies-note></p>
         <p id="docs-kinds" class="small"></p>
         <div class="scroll"><table>
-          <thead><tr><th>When</th><th>Client</th><th>Document</th><th>Pages</th><th>How</th><th>Your reference</th></tr></thead>
+          <thead><tr><th>When</th><th>Client</th><th>Document</th><th>Pages</th><th>How</th><th>Your reference</th><th>Copy of the file</th></tr></thead>
           <tbody id="docs"></tbody>
         </table></div>
         <p id="docs-empty" class="muted" hidden>None yet. A line appears for each file an app sends to <code>/v1/ocr</code>, <code>/v1/extract</code> or <code>/v1/jobs</code>.</p>
+      </div>
+    </section>
+
+    <section data-panel="checks" hidden>
+      <div class="card">
+        <h2>Authenticity checks</h2>
+        <p class="muted small">Every <code>POST /v1/authenticity/check</code>, newest first: what it found, never anything read from the picture.</p>
+        <p class="muted small" data-copies-note></p>
+        <div class="scroll"><table>
+          <thead><tr><th>When</th><th>Client</th><th>Document type</th><th>Side</th><th>Status</th><th>Reasons</th><th>Copy of the file</th></tr></thead>
+          <tbody id="checks"></tbody>
+        </table></div>
+        <p id="checks-empty" class="muted" hidden>None yet. A line appears for each picture an app sends to <code>/v1/authenticity/check</code>.</p>
       </div>
     </section>
 
@@ -327,6 +344,7 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   showError("");
   if (b.dataset.tab === "clients") loadClients().catch((e) => showError(e.message));
   if (b.dataset.tab === "jobs") loadJobs().catch((e) => showError(e.message));
+  if (b.dataset.tab === "checks") loadChecks().catch((e) => showError(e.message));
   if (b.dataset.tab === "people") loadUsers();
   if (b.dataset.tab === "changelog") loadChanges().catch((e) => showError(e.message));
 }));
@@ -532,11 +550,81 @@ async function loadJobs() {
     const tr = el("tr");
     const kind = el("td"); kind.append(el("span", x.document_label, "tag " + (x.document_type ? "ok" : "warn")));
     tr.append(el("td", when(x.at)), el("td", x.client || ""), kind, el("td", String(x.pages)),
-      el("td", x.how === "job" ? "job" : "direct"), el("td", x.external_ref || ""));
+      el("td", x.how === "job" ? "job" : "direct"), el("td", x.external_ref || ""), copyCell("documents", x, d.may_view_copies, loadJobs));
     db.append(tr);
   }
   $("#docs-kinds").textContent = d.by_type.map((k) => k.document_label + ": " + k.count).join(" · ");
   $("#docs-empty").hidden = d.documents.length > 0;
+  copiesNote(d.copies);
+}
+
+// --- copies of the files behind the lines, kept 7 days at most ---
+const SHOWN_INLINE = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
+async function copiesNote(c) {
+  let held = "";
+  try {
+    const s = await api("/stats");
+    if (s.audit_copies) held = " Now kept: " + s.audit_copies.files + " file(s), " + (s.audit_copies.bytes / 1048576).toFixed(1) + " MB.";
+  } catch (e) { /* the note is shown without the count */ }
+  const text = c.keep_days > 0
+    ? "Copies of files are kept " + c.keep_days + " days at most (" + c.ceiling_days + " at most), then destroyed; they are never in a backup." + held
+    : "Copies of files are not kept (OCR_AUDIT_COPY_DAYS=0); any left are destroyed at the next housekeeping. They are never in a backup." + held;
+  document.querySelectorAll("[data-copies-note]").forEach((n) => { n.textContent = text; });
+}
+function copyCell(kind, x, mayView, reload) {
+  const td = el("td");
+  if (x.copy === "gone") { td.append(el("span", "copy gone", "muted small")); return td; }
+  if (x.copy !== "kept") return td;
+  if (mayView) {
+    const view = el("button", "View", "link"); view.type = "button";
+    view.addEventListener("click", () => viewCopy(kind, x.id));
+    const gone = el("button", "Destroy", "link danger"); gone.type = "button";
+    gone.addEventListener("click", async () => {
+      if (!confirm("Destroy the copy of this file now? The line stays.")) return;
+      try { await copyRequest(kind, x.id, { method: "DELETE" }); reload().catch((e) => showError(e.message)); } catch (e) { showError(e.message); }
+    });
+    td.append(view, document.createTextNode(" · "), gone, document.createTextNode(" "));
+  }
+  td.append(el("span", "until " + when(x.copy_until), "muted small"));
+  return td;
+}
+async function copyRequest(kind, id, opts = {}) {
+  const r = await fetch("/admin/" + kind + "/" + encodeURIComponent(id) + "/copy", { ...opts, headers: { "X-Admin-Token": token } });
+  if (r.status === 401) { signOut(); throw new Error("You are signed out: sign in again."); }
+  if (!r.ok) { const b = await r.json().catch(() => null); throw new Error((b && b.message) || ("Request failed (" + r.status + ")")); }
+  return r;
+}
+// The copy needs the console's token, which a plain link cannot send: it is fetched here and opened in a new tab.
+// Only a JPEG, PNG, WebP or PDF is ever shown; anything else is saved as a file and never opened.
+async function viewCopy(kind, id) {
+  const w = window.open("", "_blank");
+  if (w) { w.opener = null; w.document.title = "Loading…"; }
+  try {
+    const r = await copyRequest(kind, id);
+    const type = (r.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    const inline = (r.headers.get("content-disposition") || "").toLowerCase().startsWith("inline") && SHOWN_INLINE.includes(type);
+    const url = URL.createObjectURL(new Blob([await r.arrayBuffer()], { type: inline ? type : "application/octet-stream" }));
+    if (inline && w) w.location.href = url;
+    else {
+      if (w) w.close();
+      const a = document.createElement("a"); a.href = url; a.download = id + (inline ? "." + type.split("/")[1] : ".bin"); a.click();
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+  } catch (e) { if (w) w.close(); showError(e.message); }
+}
+
+async function loadChecks() {
+  const d = await api("/authenticity");
+  const tb = $("#checks"); tb.replaceChildren();
+  for (const x of d.checks) {
+    const tr = el("tr");
+    const st = el("td"); st.append(el("span", x.status, "tag " + (x.status === "clear" ? "ok" : x.status === "suspicious" ? "bad" : "warn")));
+    tr.append(el("td", when(x.at)), el("td", x.client || ""), el("td", x.document_type || ""), el("td", x.side || ""), st,
+      el("td", x.reasons.join(", ")), copyCell("authenticity", x, d.may_view_copies, loadChecks));
+    tb.append(tr);
+  }
+  $("#checks-empty").hidden = d.checks.length > 0;
+  copiesNote(d.copies);
 }
 
 $("#t-type").addEventListener("change", () => { $("#t-fields-box").hidden = $("#t-type").value !== "custom"; });
