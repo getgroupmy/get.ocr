@@ -53,7 +53,17 @@ def require_client(x_api_key: str = Header(default=""), db: Session = Depends(ge
     if not _within_rate(client.id):
         raise ApiError(429, "rate_limited", f"more than {get_settings().rate_per_minute} requests in a minute; "
                                             "slow down and try again")
+    release(db)
     return client
+
+
+def release(db: Session) -> None:
+    """End the session's transaction, so that its database connection goes back to the pool while
+    the request reads its file, which can take a minute in a queue for the reader or the model.
+    The session takes a connection again the moment it next needs one (the usage line at the end).
+    Held for the whole request, a burst of uploads used every connection of the pool, and the
+    next request waited 30 s for one and failed."""
+    db.commit()  # expire_on_commit is off: what was loaded stays usable
 
 
 SESSION_HOURS, REMEMBER_DAYS = 12, 30
@@ -173,4 +183,5 @@ def require_admin(request: Request, x_admin_token: str = Header(default=""), db:
     if "/users" in request.url.path:
         raise ApiError(403, "forbidden", "only the owner's token manages console users")
     request.state.admin, request.state.role = user.name, user.role
+    release(db)
     return user.name

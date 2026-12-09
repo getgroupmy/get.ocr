@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from starlette.formparsers import MultiPartParser
 
 from . import engine, jawi, llm, service, signatures
@@ -116,6 +117,14 @@ app.include_router(admin.copies_router)
 @app.exception_handler(ApiError)
 async def _api_error(_: Request, exc: ApiError):
     return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status)
+
+
+@app.exception_handler(SATimeoutError)
+async def _db_busy(_: Request, __: SATimeoutError):
+    # no database connection came free in time: the server is busy, not broken, and a later try may get through
+    log.warning("busy: no database connection came free in time")
+    return JSONResponse({"error": "busy", "message": "the server is busy; try again in a few seconds"},
+                        status_code=503, headers={"Retry-After": "5"})
 
 
 @app.exception_handler(RequestValidationError)
