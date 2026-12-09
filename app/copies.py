@@ -74,6 +74,7 @@ def keep(db: Session, record_kind: str, record_ids: Iterable[str], client_id: st
         cap = int(get_settings().audit_copy_max_gb * 1024 ** 3)
         if len(data) > cap:
             return
+        db.connection()  # a connection first: a server too busy to give one leaves no file without its row
         sha = hashlib.sha256(data).hexdigest()
         path = _path(sha)
         path.parent.mkdir(parents=True, exist_ok=True)

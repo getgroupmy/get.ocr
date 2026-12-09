@@ -646,13 +646,33 @@ def enqueue(job_id: str) -> None:
     _queue.put(job_id)
 
 
+def _when_free(write):  # noqa: ANN001, ANN202
+    """Run a job's write to the database, waiting and trying again while no connection comes free
+    (a burst of uploads to read now may hold them all for a while): a job is never left half done
+    for want of a connection."""
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+    for wait in (2, 5, 10, 20, 30, None):
+        try:
+            return write()
+        except PoolTimeout:
+            if wait is None:
+                raise
+            log.warning("no database connection came free for a job; trying again in %s s", wait)
+            time.sleep(wait)
+
+
 def process(job_id: str) -> None:
-    with session_scope() as db:
-        job = db.get(Job, job_id)
-        if job is None or job.status not in ("queued", "processing"):
-            return
-        job.status = "processing"
-        options, client_id, size = dict(job.options or {}), job.client_id, job.size_bytes
+    def begin():  # noqa: ANN202
+        with session_scope() as db:
+            job = db.get(Job, job_id)
+            if job is None or job.status not in ("queued", "processing"):
+                return None
+            job.status = "processing"
+            return dict(job.options or {}), job.client_id, job.size_bytes
+    begun = _when_free(begin)
+    if begun is None:
+        return
+    options, client_id, size = begun
     started = time.monotonic()
     result, error, data = None, None, None
     try:
@@ -665,6 +685,11 @@ def process(job_id: str) -> None:
     except Exception:  # noqa: BLE001
         log.exception("job %s failed", job_id)
         error = ("internal_error", "the document could not be read")
+    _when_free(lambda: _finish(job_id, options, client_id, size, started, result, error, data))
+
+
+def _finish(job_id: str, options: dict, client_id: str, size: int, started: float, result, error, data) -> None:  # noqa: ANN001
+    """A job's outcome, written in one go (and so tried again whole when no connection came free)."""
     with session_scope() as db:
         job = db.get(Job, job_id)
         if job is None:  # deleted by the client while it was being read
