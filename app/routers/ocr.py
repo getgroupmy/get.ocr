@@ -12,6 +12,8 @@ import time
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError, PendingRollbackError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.orm import Session
 
 from .. import authenticity, copies, extract, hints, service, storage
@@ -286,21 +288,38 @@ async def _now(db: Session, client: ApiClient, data: bytes, options: dict, kind:
         service.record_document(db, client.id, "sync", result, external_ref=ref, data=data)
         service.apply_corrections(db, client.id, result)
         service.note_duplicates(db, client.id, data, result)
-    _keep(db, bookkeeping)
+    _keep(db, bookkeeping, result)
     return result
 
 
-def _keep(db: Session, write) -> None:  # noqa: ANN001
+def _keep(db: Session, write, result: Optional[dict] = None) -> None:  # noqa: ANN001
     """Write a call's usage line (and its record line, corrections and duplicates) and commit them
     before the answer leaves, so the line can be asked for at once. Never fails the call: the
     connection is taken again here, after the reading (auth.release gave it back), and a server too
-    busy to give one in time, or any other failure, loses the lines and never the reading or its error."""
+    busy to give one in time, or any other failure, loses the lines and never the reading or its error.
+    `result`: the answer, whose keys for remembered corrections and duplicates are then given as
+    unknown (null, none corrected) rather than left out."""
     try:
         write()
         db.commit()
     except Exception as exc:  # noqa: BLE001
         db.rollback()
-        service.log.warning("the usage count and the record line of a call were not kept: %s", type(exc).__name__)
+        busy = isinstance(exc, (SATimeoutError, OperationalError, PendingRollbackError))
+        service.log.warning("the usage count and the record line of a call were not kept: %s", type(exc).__name__,
+                            exc_info=not busy)  # a server too busy says so in a line; anything else, in full
+        if result is not None:
+            _unknown_memory(result)
+
+
+def _unknown_memory(result: dict) -> None:
+    """The keys the memory of corrections and duplicates gives, where it could not be asked."""
+    duplicates = get_settings().duplicate_days > 0
+    for doc in result.get("documents") or ([result] if "fields" in result else []):
+        doc.setdefault("corrected_from_memory", {})
+        if duplicates:
+            doc.setdefault("duplicate", {"same_document_first_seen": None})
+    if duplicates:
+        result.setdefault("duplicate_file_first_seen", None)
 
 
 @router.post("/searchable", openapi_extra=_FILE_BODY, summary="Turn a scan into a searchable PDF")
@@ -515,7 +534,7 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
         service.apply_corrections(db, client.id, read)
         # a file whose fields could not be had is sent again: that sending is then no duplicate of this one
         service.note_duplicates(db, client.id, data, read, remember=not failed)
-    _keep(db, bookkeeping)
+    _keep(db, bookkeeping, read)
     part.update({k: read[k] for k in ("corrected_from_memory", "duplicate") if k in read})
     result["duplicate_file_first_seen"] = read.get("duplicate_file_first_seen")
     return result

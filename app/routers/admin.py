@@ -405,6 +405,17 @@ def system_status(request: Request):
         return {**system.version(), "updatable": False, "reason": str(exc)[:300], "waiting": []}
 
 
+def _audit_after(db: Session, request: Request, action: str, detail: str) -> None:
+    """A line of the activity log written after a long step (the connection was given back while it
+    ran): a server too busy to give one again loses the line, never the step's own outcome."""
+    try:
+        _audit(db, request, action, detail)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        service.log.warning("a line of the activity log was not kept (%s): %s", action, type(exc).__name__)
+
+
 @router.post("/system/update")
 def system_update(request: Request, db: Session = Depends(get_db)):
     """Bring in the latest version, check that it starts (and go back if it does not), then restart."""
@@ -415,14 +426,12 @@ def system_update(request: Request, db: Session = Depends(get_db)):
     except system.UpdateError as exc:
         system.record({"status": "failed", "how": "console", "by": who, "from": system.version().get("commit"),
                        "to": None, "error": str(exc)[:1000], "changes": []})
-        _audit(db, request, "system.update_failed", str(exc)[:120])
-        db.commit()
+        _audit_after(db, request, "system.update_failed", str(exc)[:120])
         raise ApiError(409, "update_failed", str(exc)[:1000]) from exc
     system.record({"status": "updated", "how": "console", "by": who, "from": out["from"], "to": out["to"],
                    "changes": out["applied"], "steps": out["steps"]})
-    _audit(db, request, "system.updated", f"{out['from']} -> {out['to']}")
-    db.commit()
-    system.restart_soon()
+    _audit_after(db, request, "system.updated", f"{out['from']} -> {out['to']}")
+    system.restart_soon()  # whatever became of the log line: the new code is in place
     return {**out, "restarting": True}
 
 

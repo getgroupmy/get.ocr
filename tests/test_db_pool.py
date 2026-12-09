@@ -140,3 +140,67 @@ def test_a_pool_that_runs_dry_answers_busy_not_a_server_error(client, api_key, m
     assert r.status_code == 503
     assert r.json()["error"] == "busy"
     assert r.headers["retry-after"] == "5"
+
+
+def test_a_dry_pool_gives_the_memory_keys_as_unknown_not_missing(client, api_key, small_pool, monkeypatch):
+    def run(data, options, max_pages):  # noqa: ANN001, ANN202
+        _take_the_pool(small_pool, 3)
+        return {**_answer(), "document_type": "custom", "fields": {"plate_number": "ABC1234"}}
+    monkeypatch.setattr(service, "run", run)
+    r = client.post("/v1/extract", json={"file": PNG, "type": "custom", "fields": "plate_number"}, headers=api_key)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["duplicate_file_first_seen"] is None
+    assert body["corrected_from_memory"] == {}
+    assert body["duplicate"] == {"same_document_first_seen": None}
+    time.sleep(1.2)
+
+
+def test_a_job_waits_for_a_connection_rather_than_being_left_half_done(monkeypatch):
+    tries = []
+
+    def write():  # noqa: ANN202
+        tries.append(1)
+        if len(tries) < 3:
+            raise SATimeoutError("QueuePool limit reached")
+        return "written"
+    monkeypatch.setattr(service.time, "sleep", lambda s: None)
+    assert service._when_free(write) == "written" and len(tries) == 3
+
+
+def test_no_copy_is_written_when_no_connection_comes_free(small_pool):
+    from app import copies
+    folder = get_settings().audit_dir
+    before = set(folder.iterdir()) if folder.is_dir() else set()
+    _take_the_pool(small_pool, 3)
+    with dbmod.session_scope() as db:
+        copies.keep(db, "document", ["doc_made_up"], "no-client", b"\xff\xd8\xff made-up picture bytes")  # never raises
+    after = set(folder.iterdir()) if folder.is_dir() else set()
+    assert after == before
+    time.sleep(1.2)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_console_update_keeps_its_outcome_when_the_log_line_cannot_be_written(client, monkeypatch, fails):
+    from app import system
+    from app.routers import admin
+    from tests.conftest import ADMIN
+    restarts = []
+
+    def update():  # noqa: ANN202
+        if fails:
+            raise system.UpdateError("the new version did not start; rolled back")
+        return {"from": "aaaa", "to": "bbbb", "applied": [], "steps": []}
+
+    def no_line(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        raise SATimeoutError("QueuePool limit reached")
+    monkeypatch.setattr(system, "update", update)
+    monkeypatch.setattr(system, "record", lambda entry: None)
+    monkeypatch.setattr(system, "restart_soon", lambda: restarts.append(1))
+    monkeypatch.setattr(admin, "_may_update", lambda request: "owner")
+    monkeypatch.setattr(admin, "_audit", no_line)
+    r = client.post("/admin/api/system/update", headers=ADMIN)
+    if fails:
+        assert (r.status_code, r.json()["error"]) == (409, "update_failed") and not restarts
+    else:
+        assert r.status_code == 200 and restarts == [1]
