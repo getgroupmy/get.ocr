@@ -275,22 +275,32 @@ async def _now(db: Session, client: ApiClient, data: bytes, options: dict, kind:
     except ApiError as exc:
         if kind == "extract":
             service.note_slow_failure("/v1/extract", exc, options.get("extract") or "auto", time.monotonic() - began)
-        service.record_usage(db, client.id, kind, False, 0, len(data), 0)
-        db.commit()
+        _keep(db, lambda: service.record_usage(db, client.id, kind, False, 0, len(data), 0))
         raise
-    service.record_usage(db, client.id, kind, True, len(result["pages"]), len(data), result["duration_ms"])
     if kind == "extract":
         service.note_if_slow("/v1/extract", result, options.get("extract") or "auto")
-    # what kind it was, never its content; the file itself is kept encrypted for the owner, 7 days at most
-    service.record_document(db, client.id, "sync", result, external_ref=ref, data=data)
-    service.apply_corrections(db, client.id, result)
-    service.note_duplicates(db, client.id, data, result)
-    try:
-        db.commit()  # before the answer leaves: the line can be asked for at once
-    except Exception as exc:  # noqa: BLE001 - keeping the count and the record never fails a reading
-        db.rollback()
-        service.log.warning("the usage count and the record line of a reading were not kept: %s", type(exc).__name__)
+
+    def bookkeeping() -> None:
+        service.record_usage(db, client.id, kind, True, len(result["pages"]), len(data), result["duration_ms"])
+        # what kind it was, never its content; the file itself is kept encrypted for the owner, 7 days at most
+        service.record_document(db, client.id, "sync", result, external_ref=ref, data=data)
+        service.apply_corrections(db, client.id, result)
+        service.note_duplicates(db, client.id, data, result)
+    _keep(db, bookkeeping)
     return result
+
+
+def _keep(db: Session, write) -> None:  # noqa: ANN001
+    """Write a call's usage line (and its record line, corrections and duplicates) and commit them
+    before the answer leaves, so the line can be asked for at once. Never fails the call: the
+    connection is taken again here, after the reading (auth.release gave it back), and a server too
+    busy to give one in time, or any other failure, loses the lines and never the reading or its error."""
+    try:
+        write()
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        service.log.warning("the usage count and the record line of a call were not kept: %s", type(exc).__name__)
 
 
 @router.post("/searchable", openapi_extra=_FILE_BODY, summary="Turn a scan into a searchable PDF")
@@ -304,10 +314,9 @@ async def searchable_pdf(request: Request, client: ApiClient = Depends(require_c
         pdf, pages = await run_in_threadpool(searchable.build, data, options.get("pages"), get_settings().sync_max_pages,
                                           options.get("engine") if options.get("engine") in ("detect", "jawi", "arabic", "tamil", "thai") else None)
     except ApiError:
-        service.record_usage(db, client.id, "sync", False, 0, len(data), 0)
-        db.commit()
+        _keep(db, lambda: service.record_usage(db, client.id, "sync", False, 0, len(data), 0))
         raise
-    service.record_usage(db, client.id, "sync", True, pages, len(data), 0)
+    _keep(db, lambda: service.record_usage(db, client.id, "sync", True, pages, len(data), 0))
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'attachment; filename="searchable.pdf"'})
 
 
@@ -491,27 +500,24 @@ async def analyse_now(request: Request, client: ApiClient = Depends(require_clie
         result = await run_in_threadpool(service.analyse, data, options, asked, get_settings().sync_max_pages)
     except ApiError as exc:
         service.note_slow_failure("/v1/analyse", exc, expected or "auto", time.monotonic() - began)
-        service.record_usage(db, client.id, usage, False, 0, len(data), 0)
-        db.commit()
+        _keep(db, lambda: service.record_usage(db, client.id, usage, False, 0, len(data), 0))
         raise
     service.note_if_slow("/v1/analyse", result, expected or "auto")
     part = result.get("extract") or {}
     failed = part.get("status") == "failed"  # the fields were asked for and could not be had: counted as a failure,
-    service.record_usage(db, client.id, usage, not failed, result["pages_read"], len(data), result["duration_ms"])  # work and all
-    # the record takes what the document was found to be: never what the caller expected or what it was read as
-    service.record_document(db, client.id, "sync", {"identified_type": result["identify"]["type"], "pages": result["pages"]},
-                            external_ref=ref, data=data)
     read = {"document_type": part["read_as"], "fields": part["fields"]} if part.get("status") == "done" else {}
-    service.apply_corrections(db, client.id, read)
-    # a file whose fields could not be had is sent again: that sending is then no duplicate of this one
-    service.note_duplicates(db, client.id, data, read, remember=not failed)
+
+    def bookkeeping() -> None:
+        service.record_usage(db, client.id, usage, not failed, result["pages_read"], len(data), result["duration_ms"])  # work and all
+        # the record takes what the document was found to be: never what the caller expected or what it was read as
+        service.record_document(db, client.id, "sync", {"identified_type": result["identify"]["type"], "pages": result["pages"]},
+                                external_ref=ref, data=data)
+        service.apply_corrections(db, client.id, read)
+        # a file whose fields could not be had is sent again: that sending is then no duplicate of this one
+        service.note_duplicates(db, client.id, data, read, remember=not failed)
+    _keep(db, bookkeeping)
     part.update({k: read[k] for k in ("corrected_from_memory", "duplicate") if k in read})
     result["duplicate_file_first_seen"] = read.get("duplicate_file_first_seen")
-    try:
-        db.commit()  # before the answer leaves: the line can be asked for at once
-    except Exception as exc:  # noqa: BLE001 - keeping the count and the record never fails a reading
-        db.rollback()
-        service.log.warning("the usage count and the record line of a reading were not kept: %s", type(exc).__name__)
     return result
 
 
