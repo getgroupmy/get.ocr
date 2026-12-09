@@ -515,6 +515,23 @@ def _is_a_card(lines: list[dict], scale: float) -> bool:
     return len(heights) >= 3 and min(heights) >= CARD_SMALLEST
 
 
+@contextlib.contextmanager
+def lines_on_a_copy(img: np.ndarray):  # noqa: ANN201
+    """While it lasts, the lines of a photo longer than `find_lines_side` are looked for on a copy that
+    long, and each line is read from the photo itself. Finding where the lines stand is most of the
+    work and grows with the picture; reading them from the photo keeps what is read the same. A
+    smaller look already asked for (a card's) is kept."""
+    side = get_settings().find_lines_side
+    if not side or _find_at.get() or max(img.shape[:2]) <= side:
+        yield
+        return
+    token = _find_at.set(side)
+    try:
+        yield
+    finally:
+        _find_at.reset(token)
+
+
 def read_card(img: np.ndarray) -> Optional[tuple[list[dict], np.ndarray, float]]:
     """read_upright for a picture its sender says is a card, its lines looked for on a copy no longer than
     CARD_SIDE and read from the picture itself: the same text in about half the time. None where that would
@@ -650,7 +667,10 @@ def read(img: np.ndarray, script: Optional[str] = None) -> list[dict]:
     if get_settings().even_lighting:
         evened = even_lighting(img)
         img = img if evened is None else evened
-    with _run_lock, _finding_at(eng, _find_at.get()):
+    side = _find_at.get()
+    if side and max(img.shape[:2]) <= side:
+        side = None  # a picture no longer than the copy is looked over as it is (never enlarged to it)
+    with _run_lock, _finding_at(eng, side):
         # The library remembers the switches of its last call, so every call names them all.
         r = eng(img, use_det=True, use_cls=True, use_rec=True, text_score=0.5)
         # It gives no line at all where it could read nothing, which is every Jawi line: ask

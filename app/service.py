@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import Optional
 
+import contextlib
 import logging
 import queue
 import re
@@ -140,7 +141,12 @@ def recognise(data: bytes, options: dict, max_pages: int) -> dict:
                     and hints.is_card(options.get("hint")) else None
                 if as_card is not None:
                     out["read_as"] = "card"
-                lines, upright, turned = as_card or engine.read_upright(page.image, script)
+                got = as_card
+                if got is None:
+                    # a large photo: its lines are looked for on a smaller copy, and read from the photo itself
+                    with engine.lines_on_a_copy(page.image) if doc.kind == "image" else contextlib.nullcontext():
+                        got = engine.read_upright(page.image, script)
+                lines, upright, turned = got
                 if turned:  # the page lay on its side: positions are given on the page turned upright
                     page.image = upright
                     out.update(width=upright.shape[1], height=upright.shape[0], rotated=turned)

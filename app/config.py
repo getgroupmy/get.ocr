@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     min_confidence: float = 0.5  # lines the model is less sure of than this are dropped
     pdf_dpi: int = 200  # resolution PDF pages are rendered at before reading
     max_image_side: int = 3000  # larger images and pages are scaled down to this
+    # A photo longer than this has its lines looked for on a copy this long; each line is still read from
+    # the photo itself, so what is read stays the same (checked on 266 real photos), only sooner. 0: off.
+    find_lines_side: int = 2000
     # A PDF with stored text: the pictures on up to this many pages per request are read as well, for
     # the words of a letterhead or crest that the stored text does not have. 0 turns it off.
     picture_text_pages: int = 10
