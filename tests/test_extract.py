@@ -1917,3 +1917,102 @@ def test_the_dots_of_an_order_slips_date_and_time_are_no_price():
         assert orders.parse([{"page": 1, "lines": lines(rows)}]) is None, rows
         assert extract._titled(text) is None and extract.guess_type(text) != "order", rows
         assert extract.identify([{"page": 1, "lines": lines(rows)}], [text]) != "order", rows
+
+
+# --- the back of the driving licence: its serial; the licence's kind ------------------------------
+LICENCE_BACK = [
+    _at("12:30", 40, 10, 18), _at("KELAS LESEN MEMANDU", 560, 190), _at("Driving Licence Classes", 600, 220, 18),
+    _at("JPJL6", 880, 170, 18), _at("4827153", 180, 260), _at("kT7Rvb2W", 180, 290),
+    _at("A BTM < 450 KG", 440, 260), _at("E BTM > 7500 KG", 740, 260), _at("A1 BTM < 3500 KG", 440, 290),
+    _at("B > 500 SP", 440, 322), _at("B2 < 250 SP", 440, 386), _at("C Motosikal Tiga Roda", 440, 418),
+    _at("D BTM < 3500 KG", 440, 450), _at("M Mahkamah", 740, 482),
+    _at("Ketua Pengarah Pengangkutan Jalan", 110, 560, 14), _at("Fullscreen View Licence", 1040, 300, 18)]
+
+
+def test_the_back_of_a_driving_licence_gives_its_serial():
+    from app import licence
+    out = licence.parse([{"page": 1, "width": 1126, "lines": LICENCE_BACK}])
+    assert out["kind"] == "driving_licence" and out["extra"] == {"side": "back"}
+    assert out["fields"] == {"serial_number": "4827153", "serial_code": "kT7Rvb2W"}
+    # the code alone is no serial: the digits come first
+    assert licence.back([ln for ln in LICENCE_BACK if ln["text"] != "4827153"]) is None
+    # a page that only names the classes, with no table of them, is not the back
+    assert licence.back(LICENCE_BACK[:6]) is None
+    # nor is a page that holds the holder's number
+    assert licence.back(LICENCE_BACK + [_at("850203075271", 180, 330)]) is None
+
+
+def test_the_front_and_back_sent_together_give_one_answer_with_the_serial():
+    from datetime import date
+    from app import licence
+    out = licence.parse([{"page": 1, "width": 1126, "lines": LICENCE_BACK}, {"page": 2, "width": 1136, "lines": DRIVING}],
+                        today=date(2024, 6, 1))
+    f = out["fields"]
+    assert out["kind"] == "driving_licence" and out["page"] == 2 and "side" not in out["extra"]
+    assert (f["holder_name"], f["serial_number"], f["serial_code"]) == ("LIM AH KOW BIN ABDULLAH", "4827153", "kT7Rvb2W")
+
+
+def test_the_back_is_read_through_the_analyse_path_with_its_type_given(fake_model):
+    text = "\n".join(ln["text"] for ln in LICENCE_BACK)
+    out = extract.run([{"page": 1, "width": 1126, "height": 707, "lines": LICENCE_BACK, "text": text}], [text], "driving_licence")
+    f = out["fields"]
+    assert (out["document_type"], out["read_by"], out["model_calls"]) == ("driving_licence", "labels", 0)
+    assert (f["serial_number"], f["serial_code"], f["side"]) == ("4827153", "kT7Rvb2W", "back")
+    assert f["holder_name"] is None and f["id_number"] is None
+    # turned half a circle, it is read all the same
+    turned = [{**ln, "box": [[1126 - x, 707 - y] for x, y in ln["box"]]} for ln in LICENCE_BACK]
+    out = extract.run([{"page": 1, "width": 1126, "height": 707, "lines": turned, "text": text}], [text], "driving_licence")
+    assert out["fields"]["serial_number"] == "4827153"
+
+
+def test_a_driving_licence_says_its_kind_and_a_competent_one_is_taken_for_cdl():
+    from datetime import date
+    from app import licence
+    page = {"page": 1, "width": 1136, "lines": DRIVING}
+    assert licence.parse([page], today=date(2024, 6, 1))["fields"]["licence_type"] == "CDL"
+    for words, kind in (("LESEN MEMANDU PERCUBAAN", "PDL"), ("Probationary Driving Licence", "PDL"),
+                        ("LESEN BELAJAR", "LDL"), ("LDL", "LDL")):
+        lines = DRIVING + [_at(words, 60, 20, 18)]
+        assert licence.parse([{**page, "lines": lines}], today=date(2024, 6, 1))["fields"]["licence_type"] == kind, words
+    # the MyJPJ app's tab naming a competent licence says what is taken anyway
+    assert licence.parse([{"page": 1, "width": 1080, "lines": MYJPJ}], today=date(2026, 12, 1))["fields"]["licence_type"] == "CDL"
+    # the vocational licence keeps its own: PSV, GDL
+    out = licence.parse([{"page": 1, "width": 1136, "lines": VOCATIONAL}], today=date(2024, 1, 1))
+    assert "licence_type" not in out["fields"] and out["fields"]["licence_types"] == "PSV, GDL"
+
+
+def test_the_front_and_back_sent_together_through_the_analyse_path_give_the_serial(fake_model):
+    def page(n, lines, w=1136, h=720):
+        return {"page": n, "width": w, "height": h, "lines": lines, "text": "\n".join(ln["text"] for ln in lines)}
+    front, rear = page(1, DRIVING), page(2, LICENCE_BACK, 1126, 707)
+    for pages in ([front, rear], [{**rear, "page": 1}, {**front, "page": 2}]):
+        for wanted in ("driving_licence", "auto"):
+            out = extract.run(pages, [p["text"] for p in pages], wanted)
+            f = out["fields"]
+            assert out["document_type"] == "driving_licence" and f["holder_name"] == "LIM AH KOW BIN ABDULLAH", wanted
+            assert (f["serial_number"], f["serial_code"]) == ("4827153", "kT7Rvb2W"), wanted
+            assert f.get("side") is None
+    # the front photographed upside down, the back the right way up: each is read its own way up
+    turned = page(1, [{**ln, "box": [[1136 - x, 720 - y] for x, y in ln["box"]]} for ln in DRIVING])
+    out = extract.run([turned, rear], [turned["text"], rear["text"]], "auto")
+    assert out["fields"]["holder_name"] == "LIM AH KOW BIN ABDULLAH" and out["fields"]["serial_number"] == "4827153"
+
+
+def test_the_back_sent_alone_is_named_and_read_without_its_type_given(fake_model):
+    from app import licence
+    text = "\n".join(ln["text"] for ln in LICENCE_BACK)
+    assert licence.card_kind(LICENCE_BACK) == "driving_licence"
+    assert extract.name_form([{"page": 1, "lines": LICENCE_BACK}])[0] == "driving_licence"
+    out = extract.run([{"page": 1, "width": 1126, "height": 707, "lines": LICENCE_BACK, "text": text}], [text], "auto")
+    f = out["fields"]
+    assert (out["document_type"], out["read_by"]) == ("driving_licence", "labels")
+    assert (f["serial_number"], f["serial_code"], f["side"]) == ("4827153", "kT7Rvb2W", "back")
+
+
+def test_a_word_elsewhere_in_the_picture_does_not_change_the_licence_kind():
+    from datetime import date
+    from app import licence
+    for words in ("Learner driver tips", "Tempoh percubaan aplikasi", "probation period ends"):
+        lines = DRIVING + [_at(words, 60, 900, 18)]
+        out = licence.parse([{"page": 1, "width": 1136, "lines": lines}], today=date(2024, 6, 1))
+        assert out["fields"]["licence_type"] == "CDL", words

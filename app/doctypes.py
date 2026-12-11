@@ -330,10 +330,12 @@ DOCS: dict[str, dict] = {
     "driving_licence": _doc(
         "Driving licence", "a driving licence",
         "holder_name, id_number, licence_number, nationality, classes, licence_type, issue_date:d, expiry_date:d, address, "
-        "date_of_birth:d",
+        "date_of_birth:d, serial_number, serial_code",
         checks=(("order", "validity", "issue_date", "expiry_date"),),
         words=r"lesen memandu|driving licen[cs]e|kelas|tempoh sah|\bcdl\b|\bgdl\b|\bpdl\b",
-        hints="classes are the vehicle classes as printed (for example \"B2 D\"); licence_type is CDL, PDL, LDL, GDL or PSV."),
+        hints="classes are the vehicle classes as printed (for example \"B2 D\"); licence_type is CDL, PDL, LDL, GDL or PSV. "
+              "serial_number and serial_code are printed without a label at the top left of the card's back, over the "
+              "table of classes: the digits, and under them a code of letters and digits."),
     "vocational_licence": _doc(
         "Vocational licence (PSV, GDL)", "a Malaysian vocational driving licence (Lesen Vokasional: PSV or GDL)",
         "holder_name, id_number, nationality, licence_types, classes, issue_date:d, expiry_date:d, date_of_birth:d",

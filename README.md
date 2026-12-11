@@ -640,7 +640,12 @@ by where each value stands and what it looks like, with no model asked. Both are
   `expiry_date`, the address on a driving licence, and `expired`. The date of birth is the printed
   one when the card has it (then checked against the number, `birth_date_matches_number`), or
   worked out from the number. A vocational licence also gives `licence_types` and `e_hailing`:
-  whether its class covers e-hailing.
+  whether its class covers e-hailing. A driving licence also gives `licence_type`: `LDL` or `PDL`
+  where the card or the MyJPJ app around it says learner or probationary, else `CDL` (the card
+  of a competent licence does not print its kind). The back of a driving licence (its heading
+  "Kelas Lesen Memandu" over the table of classes) gives `serial_number`, the digits at its top
+  left, and `serial_code`, the code of letters and digits under them. Sent alone, the back's
+  answer has `side`: `back` and only those two; sent with the front, they are added to the front's.
 
 - `motor_insurance`: schedules, cover notes and takaful confirmations of the insurers seen so far.
   Each value is looked for beside or under its label and taken only when it has the right shape;
