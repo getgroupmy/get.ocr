@@ -1343,6 +1343,23 @@ FORMS = {kind: _own_print(read) for kind, read in {
     "vehicle_registration": vehicle.parse, "road_tax": roadtax.parse, "vocational_licence": _licence("vocational_licence"),
     "driving_licence": _licence("driving_licence"), "mykad": mykad.parse, "driver_permit": permits.evp,
     "vehicle_inspection": permits.inspection, "motor_insurance": insurance.parse, "order": orders.parse}.items()}
+# the back of a driving licence, on a page of its own: its serial, which joins the front's fields
+_LICENCE_BACK = _own_print(lambda pages: licence.back((pages[0].get("lines") or [])) if pages else None)
+
+
+def _licence_serial(form: dict, pages: list[dict]) -> None:
+    """The serial from the back of a driving licence sent with its front, either way up. The front's reader
+    is given only the pages named as the card, and all of them turned when the front was upside down: the
+    back is looked for on every page, each one way up and the other."""
+    if form.get("kind") != "driving_licence" or form["fields"].get("serial_number") or form.get("extra", {}).get("side"):
+        return
+    for page in pages:
+        found = _LICENCE_BACK([page]) or _LICENCE_BACK(_upside_down([page]))
+        if found:
+            form["fields"].update(found)
+            return
+
+
 # a kind that the model reads where its reader by position cannot follow the paper: an order slip of another build
 MODEL_TOO = ("order",)
 
@@ -1417,6 +1434,8 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         kind, turned = name_form(looked, texts)  # a heading on a page in front names it before a form behind
         if kind in FORMS:
             form, read_from = _by_form(kind, pages, looked, turned)
+            if form is not None:
+                _licence_serial(form, pages)
         elif kind is None:
             # an order list's heading names it as it does for identify, before the looser guess by words
             heading = next((h for h in map(_titled, texts[:3]) if h), None)
@@ -1429,6 +1448,8 @@ def run(pages: list[dict], texts: list[str], wanted: str, custom: Optional[dict]
         kind = wanted
         if wanted in FORMS:  # the caller says what it is: the reader takes it on its looser test, either way up
             form, read_from = _by_form(wanted, pages, look or pages)
+            if form is not None:
+                _licence_serial(form, pages)
     if kind == "table":
         table = tables.parse(pages)
         if not table["rows"]:

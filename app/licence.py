@@ -144,9 +144,12 @@ def card_kind(lines: list[dict]) -> Optional[str]:
     The card's heading has to stand as a line of its own, above what a card prints: the holder's
     twelve-digit number, the validity as two dates, the classes, the card's two-language labels.
     A rental agreement, a police report, an application form or a letter that mentions a driving
-    licence and holds an identity number is not the card."""
+    licence and holds an identity number is not the card. The back of a driving licence is named
+    too, by its heading over the table of classes and the serial beside it (see `back`)."""
     if len(lines) > 60:
         return None
+    if back(lines) is not None:  # the back: its heading over the table of classes, with the card's serial
+        return "driving_licence"
     for kind, titles in (("vocational_licence", VOCATIONAL_TITLES), ("driving_licence", DRIVING_TITLES)):
         heads, below = headings.under(lines, titles)
         if not heads:
@@ -173,8 +176,9 @@ BACK = re.compile(r"kelas\s*lesen\s*memandu|driving\s*licen[cs]e\s*classes", re.
 _TABLE_ROW = re.compile(r"\bBTM\b|\bSP\b|motosikal|mahkamah", re.I)
 # the kind of driving licence, where the card or the app around it says so: a learner's (LDL) or a probationary
 # one (PDL). The card of a competent licence (CDL) does not print its kind.
-_LEARNER = re.compile(r"\bLDL\b|lesen\s*belajar|learner", re.I)
-_PROBATION = re.compile(r"\bPDL\b|percubaan|probation", re.I)
+# Named as a licence only, so that a word elsewhere in the picture ("learner driver tips") does not change it.
+_LEARNER = re.compile(r"\bLDL\b|lesen\s*(?:memandu\s*)?belajar|learner'?s?\s*(?:driving\s*)?licen[cs]e", re.I)
+_PROBATION = re.compile(r"\bPDL\b|lesen\s*(?:memandu\s*)?percubaan|probationary\s*(?:driving\s*)?licen[cs]e", re.I)
 
 
 def back(lines: list[dict]) -> Optional[dict]:
