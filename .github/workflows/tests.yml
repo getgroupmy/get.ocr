@@ -7,14 +7,13 @@ permissions:
   contents: read
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, pc-linux]
     strategy:
       fail-fast: false
       matrix:
         python: ["3.9", "3.12"]
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
       # uv brings its own build of each Python: the runner image no longer ships 3.9,
       # which is the version on the Mac mini and so the one that has to keep working
       - run: pipx install uv
